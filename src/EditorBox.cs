@@ -1,0 +1,455 @@
+using System.Runtime.InteropServices;
+
+namespace uNote;
+
+/// <summary>
+/// Plain text editor. With <see cref="MarkdownMode"/> on, the same text is shown with
+/// Markdown formatting applied and stays editable; the text is always the Markdown source.
+/// </summary>
+[System.ComponentModel.DesignerCategory("Code")]
+internal sealed class EditorBox : RichTextBox
+{
+    private readonly System.Windows.Forms.Timer _restyleTimer = new() { Interval = 200 };
+    private int _quiet;          // > 0 while text/format changes are ours, not the user's
+    private bool _markdownMode;
+    private ITextDocument? _document;
+
+    /// <summary>Raised when the user changes the text.</summary>
+    public event EventHandler? Edited;
+
+    public EditorBox()
+    {
+        Font = new Font("Consolas", 11f);
+        BorderStyle = BorderStyle.None;
+        Dock = DockStyle.Fill;
+        DetectUrls = false;
+        AcceptsTab = true;
+        HideSelection = false;
+        ScrollBars = RichTextBoxScrollBars.Both;
+
+        _restyleTimer.Tick += (_, _) =>
+        {
+            // Changing the selection would break an IME composition (e.g. Hangul). Try again next tick.
+            if (!IsComposing())
+                Restyle();
+        };
+    }
+
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool MarkdownMode
+    {
+        get => _markdownMode;
+        set
+        {
+            if (_markdownMode == value)
+                return;
+            _markdownMode = value;
+            Restyle();
+        }
+    }
+
+    /// <summary>Replaces the whole text without marking it as edited. Line breaks must be '\n'.</summary>
+    public void LoadText(string text)
+    {
+        _quiet++;
+        try
+        {
+            Text = text;
+        }
+        finally
+        {
+            _quiet--;
+        }
+
+        if (IsHandleCreated)
+        {
+            ClearUndo();
+            Select(0, 0);
+            Restyle();
+        }
+    }
+
+    public void SetWordWrap(bool wrap)
+    {
+        if (WordWrap == wrap)
+            return;
+
+        // Recreates the window; OnHandleCreated applies the formatting again.
+        _quiet++;
+        try
+        {
+            WordWrap = wrap;
+        }
+        finally
+        {
+            _quiet--;
+        }
+    }
+
+    public void PastePlain()
+    {
+        if (!ReadOnly && Clipboard.ContainsText())
+            Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
+    }
+
+    /// <summary>
+    /// Applies the formatting for the current mode to the whole text. Sizes are derived from
+    /// <see cref="Control.Font"/>, so this is also what follows a font or DPI change.
+    /// </summary>
+    public void Restyle()
+    {
+        _restyleTimer.Stop();
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        float basePoints = Font.SizeInPoints;
+        string monoFace = Font.Name;
+        List<StyleSpan>? spans = _markdownMode ? MarkdownStyler.Parse(Text) : null;
+
+        var selection = new CHARRANGE();
+        var scroll = new Point();
+        SendMessage(Handle, EM_EXGETSEL, 0, ref selection);
+        SendMessage(Handle, EM_GETSCROLLPOS, 0, ref scroll);
+        IntPtr eventMask = SendMessage(Handle, EM_SETEVENTMASK, 0, 0);
+        SendMessage(Handle, WM_SETREDRAW, 0, 0);
+        SuspendUndo(true);
+        _quiet++;
+        try
+        {
+            CHARFORMAT2 all = NewFormat();
+            all.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT |
+                         CFM_SIZE | CFM_FACE | CFM_CHARSET | CFM_COLOR | CFM_BACKCOLOR;
+            all.dwEffects = CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR;
+            all.yHeight = Twips(basePoints);
+            all.szFaceName = _markdownMode ? SystemFonts.MessageBoxFont?.Name ?? monoFace : monoFace;
+            all.bCharSet = DEFAULT_CHARSET;
+            SendMessage(Handle, EM_SETCHARFORMAT, SCF_ALL, ref all);
+
+            if (spans is not null)
+            {
+                foreach (StyleSpan span in spans)
+                {
+                    var range = new CHARRANGE { cpMin = span.Start, cpMax = span.Start + span.Length };
+                    CHARFORMAT2 format = ToFormat(span.Style, basePoints, monoFace);
+                    SendMessage(Handle, EM_EXSETSEL, 0, ref range);
+                    SendMessage(Handle, EM_SETCHARFORMAT, SCF_SELECTION, ref format);
+                }
+            }
+        }
+        finally
+        {
+            _quiet--;
+            SuspendUndo(false);
+            SendMessage(Handle, EM_EXSETSEL, 0, ref selection);
+            SendMessage(Handle, EM_SETSCROLLPOS, 0, ref scroll);
+            SendMessage(Handle, WM_SETREDRAW, 1, 0);
+            SendMessage(Handle, EM_SETEVENTMASK, 0, eventMask);
+            Invalidate();
+        }
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        if (_quiet > 0)
+            return;
+
+        if (_markdownMode)
+        {
+            _restyleTimer.Stop();
+            _restyleTimer.Start();
+        }
+        Edited?.Invoke(this, EventArgs.Empty);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        _quiet++;
+        try
+        {
+            base.OnHandleCreated(e);
+        }
+        finally
+        {
+            _quiet--;
+        }
+
+        // The rich edit control registers itself as a drop target and would refuse files. Without
+        // that, a drop goes on to the nearest parent that accepts it: the main form opens the files.
+        RevokeDragDrop(Handle);
+
+        // A new window has lost all character formatting.
+        if (_markdownMode)
+            BeginInvoke(Restyle);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        _restyleTimer.Stop();
+        _document = null;
+        base.OnHandleDestroyed(e);
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        // The font changes when the DPI changes (WinForms rescales it). Setting the font
+        // resets the size of all text, so the formatting has to be applied again.
+        _quiet++;
+        try
+        {
+            base.OnFontChanged(e);
+        }
+        finally
+        {
+            _quiet--;
+        }
+        Restyle();
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        switch (keyData)
+        {
+            case Keys.Control | Keys.V:
+            case Keys.Shift | Keys.Insert:
+                PastePlain();
+                return true;
+
+            // Rich edit shortcuts that change formatting: alignment, line spacing,
+            // all caps, bullets, sub/superscript.
+            case Keys.Control | Keys.E:
+            case Keys.Control | Keys.R:
+            case Keys.Control | Keys.L:
+            case Keys.Control | Keys.J:
+            case Keys.Control | Keys.D1:
+            case Keys.Control | Keys.D2:
+            case Keys.Control | Keys.D5:
+            case Keys.Control | Keys.Shift | Keys.A:
+            case Keys.Control | Keys.Shift | Keys.L:
+            case Keys.Control | Keys.Oemplus:
+            case Keys.Control | Keys.Shift | Keys.Oemplus:
+                return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _restyleTimer.Dispose();
+        base.Dispose(disposing);
+    }
+
+    private static int Twips(float points) => (int)Math.Round(points * 20f);
+
+    private static CHARFORMAT2 NewFormat() =>
+        new() { cbSize = Marshal.SizeOf<CHARFORMAT2>(), szFaceName = "" };
+
+    private static CHARFORMAT2 ToFormat(TextStyle style, float basePoints, string monoFace)
+    {
+        CHARFORMAT2 format = NewFormat();
+
+        void Effect(bool? value, uint flag)
+        {
+            if (value is not bool on)
+                return;
+            format.dwMask |= flag;
+            if (on)
+                format.dwEffects |= flag;
+        }
+
+        // For these four, the CFM_ mask and CFE_ effect values are the same.
+        Effect(style.Bold, CFM_BOLD);
+        Effect(style.Italic, CFM_ITALIC);
+        Effect(style.Underline, CFM_UNDERLINE);
+        Effect(style.Strike, CFM_STRIKEOUT);
+
+        if (style.Mono)
+        {
+            format.dwMask |= CFM_FACE | CFM_CHARSET;
+            format.szFaceName = monoFace;
+            format.bCharSet = DEFAULT_CHARSET;
+        }
+        if (style.Scale > 0)
+        {
+            format.dwMask |= CFM_SIZE;
+            format.yHeight = Twips(basePoints * style.Scale);
+        }
+        if (style.Fore is Color fore)
+        {
+            format.dwMask |= CFM_COLOR;
+            format.crTextColor = ColorTranslator.ToWin32(fore);
+        }
+        if (style.Back is Color back)
+        {
+            format.dwMask |= CFM_BACKCOLOR;
+            format.crBackColor = ColorTranslator.ToWin32(back);
+        }
+        return format;
+    }
+
+    /// <summary>Keeps formatting changes out of the undo history, so Ctrl+Z only undoes typing.</summary>
+    private void SuspendUndo(bool suspend)
+    {
+        try
+        {
+            if (_document is null)
+            {
+                SendMessage(Handle, EM_GETOLEINTERFACE, 0, out IntPtr unknown);
+                if (unknown == IntPtr.Zero)
+                    return;
+                try
+                {
+                    _document = Marshal.GetObjectForIUnknown(unknown) as ITextDocument;
+                }
+                finally
+                {
+                    Marshal.Release(unknown);
+                }
+            }
+            _document?.Undo(suspend ? tomSuspend : tomResume, out _);
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or NotSupportedException)
+        {
+            // Formatting still works; it just ends up in the undo history.
+        }
+    }
+
+    private bool IsComposing()
+    {
+        if (!IsHandleCreated)
+            return false;
+        IntPtr context = ImmGetContext(Handle);
+        if (context == IntPtr.Zero)
+            return false;
+        try
+        {
+            return ImmGetCompositionStringW(context, GCS_COMPSTR, IntPtr.Zero, 0) > 0;
+        }
+        finally
+        {
+            ImmReleaseContext(Handle, context);
+        }
+    }
+
+    #region Native
+
+    private const int WM_SETREDRAW = 0x000B;
+    private const int WM_USER = 0x0400;
+    private const int EM_EXGETSEL = WM_USER + 52;
+    private const int EM_EXSETSEL = WM_USER + 55;
+    private const int EM_GETOLEINTERFACE = WM_USER + 60;
+    private const int EM_SETCHARFORMAT = WM_USER + 68;
+    private const int EM_SETEVENTMASK = WM_USER + 69;
+    private const int EM_GETSCROLLPOS = WM_USER + 221;
+    private const int EM_SETSCROLLPOS = WM_USER + 222;
+
+    private const int SCF_SELECTION = 0x0001;
+    private const int SCF_ALL = 0x0004;
+
+    private const uint CFM_BOLD = 0x00000001;
+    private const uint CFM_ITALIC = 0x00000002;
+    private const uint CFM_UNDERLINE = 0x00000004;
+    private const uint CFM_STRIKEOUT = 0x00000008;
+    private const uint CFM_BACKCOLOR = 0x04000000;
+    private const uint CFM_CHARSET = 0x08000000;
+    private const uint CFM_FACE = 0x20000000;
+    private const uint CFM_COLOR = 0x40000000;
+    private const uint CFM_SIZE = 0x80000000;
+    private const uint CFE_AUTOBACKCOLOR = 0x04000000;
+    private const uint CFE_AUTOCOLOR = 0x40000000;
+    private const byte DEFAULT_CHARSET = 1;
+
+    private const int tomSuspend = -9999995;
+    private const int tomResume = -9999994;
+    private const int GCS_COMPSTR = 0x0008;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CHARRANGE
+    {
+        public int cpMin;
+        public int cpMax;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4, CharSet = CharSet.Unicode)]
+    private struct CHARFORMAT2
+    {
+        public int cbSize;
+        public uint dwMask;
+        public uint dwEffects;
+        public int yHeight;
+        public int yOffset;
+        public int crTextColor;
+        public byte bCharSet;
+        public byte bPitchAndFamily;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szFaceName;
+        public short wWeight;
+        public short sSpacing;
+        public int crBackColor;
+        public int lcid;
+        public int dwReserved;
+        public short sStyle;
+        public short wKerning;
+        public byte bUnderlineType;
+        public byte bAnimation;
+        public byte bRevAuthor;
+        public byte bReserved1;
+    }
+
+    /// <summary>
+    /// Text Object Model document of the rich edit control. Only Undo is called; the other
+    /// members are placeholders that keep the vtable slots in order.
+    /// </summary>
+    [ComImport, Guid("8CC497C0-A1DF-11CE-8098-00AA0047BE5D"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface ITextDocument
+    {
+        void GetNameSlot();
+        void GetSelectionSlot();
+        void GetStoryCountSlot();
+        void GetStoryRangesSlot();
+        void GetSavedSlot();
+        void SetSavedSlot();
+        void GetDefaultTabStopSlot();
+        void SetDefaultTabStopSlot();
+        void NewSlot();
+        void OpenSlot();
+        void SaveSlot();
+        void FreezeSlot();
+        void UnfreezeSlot();
+        void BeginEditCollectionSlot();
+        void EndEditCollectionSlot();
+        [PreserveSig]
+        int Undo(int count, out int actual);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref CHARRANGE lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref Point lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref CHARFORMAT2 lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, out IntPtr lParam);
+
+    [DllImport("ole32.dll")]
+    private static extern int RevokeDragDrop(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+
+    [DllImport("imm32.dll")]
+    private static extern int ImmGetCompositionStringW(IntPtr hIMC, int index, IntPtr buffer, int length);
+
+    #endregion
+}

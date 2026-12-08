@@ -1,0 +1,6 @@
+bin/
+obj/
+.vs/
+*.user
+requirements.txt
+.claude.conv.*

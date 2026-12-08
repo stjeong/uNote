@@ -1,0 +1,645 @@
+using System.Text;
+
+namespace uNote;
+
+/// <summary>One open document: a tab holding an editor.</summary>
+[System.ComponentModel.DesignerCategory("Code")]
+internal sealed class DocPage : TabPage
+{
+    public EditorBox Editor { get; } = new();
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string? FilePath { get; set; }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string DisplayName { get; set; } = "";
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Encoding Encoding { get; set; } = TextFile.DefaultEncoding;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string NewLine { get; set; } = "\r\n";
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool Dirty { get; set; }
+    /// <summary>Whether the preview panel is shown while this tab is selected.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool PreviewOn { get; set; }
+
+    public DocPage()
+    {
+        Padding = Padding.Empty;
+        UseVisualStyleBackColor = true;
+        Controls.Add(Editor);
+    }
+
+    public bool IsMarkdownFile
+    {
+        get
+        {
+            string extension = Path.GetExtension(FilePath ?? "");
+            return extension.Equals(".md", StringComparison.OrdinalIgnoreCase) ||
+                   extension.Equals(".markdown", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    public void UpdateTitle()
+    {
+        Text = (Dirty ? "*" : "") + DisplayName;
+        ToolTipText = FilePath ?? DisplayName;
+    }
+}
+
+[System.ComponentModel.DesignerCategory("Code")]
+internal sealed class MainForm : Form
+{
+    private const string AppName = "uNote";
+
+    /// <summary>The program name with its version, as shown in the title bar.</summary>
+    private static readonly string AppTitle = $"{AppName} {AboutForm.Version}";
+
+    private readonly string[] _startupFiles;
+    private readonly TabControl _tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
+    private readonly MenuStrip _menu = new();
+    private readonly StatusStrip _status = new();
+    private readonly ToolStripStatusLabel _messageLabel = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _positionLabel = new();
+    private readonly ToolStripStatusLabel _modeLabel = new();
+    private readonly ToolStripStatusLabel _newLineLabel = new();
+    private readonly ToolStripStatusLabel _encodingLabel = new();
+    private readonly ContextMenuStrip _tabMenu = new();
+    private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Panel2Collapsed = true };
+    private readonly PreviewPanel _preview = new() { Dock = DockStyle.Fill };
+    private readonly System.Windows.Forms.Timer _previewTimer = new() { Interval = 300 };
+    private bool _splitPlaced;
+    private ToolStripMenuItem _previewItem = null!;
+    private ToolStripMenuItem _markdownItem = null!;
+    private ToolStripMenuItem _wordWrapItem = null!;
+    private bool _wordWrap = true;
+    private int _untitledCount;
+
+    public MainForm(string[] startupFiles)
+    {
+        _startupFiles = startupFiles;
+
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(1000, 700);
+        Text = AppTitle;
+        if (Program.LoadIcon() is { } icon)
+            Icon = icon;
+        AllowDrop = true;
+
+        BuildMenu();
+
+        _status.Items.AddRange(new ToolStripItem[]
+        {
+            _messageLabel, _positionLabel, _modeLabel, _newLineLabel, _encodingLabel,
+        });
+        foreach (ToolStripStatusLabel label in new[] { _positionLabel, _modeLabel, _newLineLabel, _encodingLabel })
+        {
+            label.BorderSides = ToolStripStatusLabelBorderSides.Left;
+            label.Padding = new Padding(6, 0, 6, 0);
+        }
+
+        _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
+        _tabs.SelectedIndexChanged += (_, _) =>
+        {
+            UpdateUi();
+            Control? content = _tabs.SelectedTab switch
+            {
+                DocPage page => page.Editor,
+                HexPage hex => hex.View,
+                _ => null,
+            };
+            if (content is not null)
+                BeginInvoke(() => content.Focus());
+        };
+        _tabs.MouseUp += OnTabsMouseUp;
+
+        // Docking is laid out from the last control added to the first.
+        _split.Panel1.Controls.Add(_tabs);
+        _split.Panel2.Controls.Add(_preview);
+        _previewTimer.Tick += (_, _) => SyncPreview();
+        Controls.Add(_split);
+        Controls.Add(_status);
+        Controls.Add(_menu);
+        MainMenuStrip = _menu;
+    }
+
+    private DocPage? Current => _tabs.SelectedTab as DocPage;
+
+    private IEnumerable<DocPage> Pages => _tabs.TabPages.OfType<DocPage>();
+
+    /// <summary>The tab that shows the file, as text or as a hex dump.</summary>
+    private TabPage? FindTab(string path, TabPage? except = null)
+    {
+        foreach (TabPage tab in _tabs.TabPages)
+        {
+            string? tabPath = tab switch
+            {
+                DocPage page => page.FilePath,
+                HexPage hex => hex.FilePath,
+                _ => null,
+            };
+            if (tab != except && string.Equals(tabPath, path, StringComparison.OrdinalIgnoreCase))
+                return tab;
+        }
+        return null;
+    }
+
+    private void BuildMenu()
+    {
+        var file = new ToolStripMenuItem("파일(&F)");
+        file.DropDownItems.Add(Item("새 탭(&T)", Keys.Control | Keys.T, () => NewTab()));
+        file.DropDownItems.Add(Item("열기(&O)...", Keys.Control | Keys.O, OpenWithDialog));
+        file.DropDownItems.Add(Item("저장(&S)", Keys.Control | Keys.S, () => Save(Current)));
+        file.DropDownItems.Add(Item("다른 이름으로 저장(&A)...", Keys.Control | Keys.Shift | Keys.S, () => SaveAs(Current)));
+        file.DropDownItems.Add(new ToolStripSeparator());
+        file.DropDownItems.Add(Item("탭 닫기(&C)", Keys.Control | Keys.W, () => CloseTab(_tabs.SelectedTab)));
+        file.DropDownItems.Add(new ToolStripSeparator());
+        file.DropDownItems.Add(Item("끝내기(&X)", Keys.None, Close));
+
+        // The editor handles these keys itself, so they are shown but not registered as menu shortcuts.
+        ToolStripMenuItem undo = Item("실행 취소(&U)", "Ctrl+Z", () => Current?.Editor.Undo());
+        ToolStripMenuItem redo = Item("다시 실행(&R)", "Ctrl+Y", () => Current?.Editor.Redo());
+        ToolStripMenuItem cut = Item("잘라내기(&T)", "Ctrl+X", () => Current?.Editor.Cut());
+        ToolStripMenuItem copy = Item("복사(&C)", "Ctrl+C", () => Current?.Editor.Copy());
+        ToolStripMenuItem paste = Item("붙여넣기(&P)", "Ctrl+V", () => Current?.Editor.PastePlain());
+        ToolStripMenuItem selectAll = Item("모두 선택(&A)", "Ctrl+A", () => Current?.Editor.SelectAll());
+        var edit = new ToolStripMenuItem("편집(&E)");
+        edit.DropDownItems.AddRange(new ToolStripItem[]
+        {
+            undo, redo, new ToolStripSeparator(), cut, copy, paste, new ToolStripSeparator(), selectAll,
+        });
+        edit.DropDownOpening += (_, _) =>
+        {
+            EditorBox? editor = Current?.Editor;
+            undo.Enabled = editor?.CanUndo == true;
+            redo.Enabled = editor?.CanRedo == true;
+            cut.Enabled = copy.Enabled = editor?.SelectionLength > 0;
+            paste.Enabled = editor is not null && Clipboard.ContainsText();
+            selectAll.Enabled = editor is not null;
+        };
+
+        // These stay enabled for every file: a disabled item would let its shortcut through to the editor.
+        _markdownItem = Item("Markdown 서식(&M)", Keys.Control | Keys.Shift | Keys.M, ToggleMarkdown);
+        _previewItem = Item("Markdown 미리 보기(&P)", Keys.Control | Keys.Shift | Keys.P, TogglePreview);
+        _wordWrapItem = Item("자동 줄 바꿈(&W)", Keys.None, ToggleWordWrap);
+        _wordWrapItem.Checked = _wordWrap;
+        var view = new ToolStripMenuItem("보기(&V)");
+        view.DropDownItems.Add(_markdownItem);
+        view.DropDownItems.Add(_previewItem);
+        view.DropDownItems.Add(_wordWrapItem);
+
+        var help = new ToolStripMenuItem("도움말(&H)");
+        help.DropDownItems.Add(Item("정보(&A)", Keys.None, ShowAbout));
+
+        _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, help });
+    }
+
+    private static ToolStripMenuItem Item(string text, Keys shortcut, Action action)
+    {
+        var item = new ToolStripMenuItem(text, null, (_, _) => action());
+        if (shortcut != Keys.None)
+            item.ShortcutKeys = shortcut;
+        return item;
+    }
+
+    private static ToolStripMenuItem Item(string text, string shortcutText, Action action)
+    {
+        return new ToolStripMenuItem(text, null, (_, _) => action()) { ShortcutKeyDisplayString = shortcutText };
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+
+        foreach (string path in _startupFiles)
+            OpenFile(path);
+        if (_tabs.TabCount == 0)
+            NewTab();
+        UpdateUi();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+
+        // Text sizes are set per character in the editors, so they are applied again for the new DPI.
+        foreach (DocPage page in Pages)
+            page.Editor.Restyle();
+    }
+
+    protected override void OnDragEnter(DragEventArgs e)
+    {
+        base.OnDragEnter(e);
+        e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    protected override void OnDragDrop(DragEventArgs e)
+    {
+        base.OnDragDrop(e);
+        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths)
+            return;
+
+        // Opened after the drop has finished: a message box shown here would freeze the program
+        // the files were dragged from until it is closed.
+        BeginInvoke(() =>
+        {
+            Activate();
+            foreach (string path in paths)
+            {
+                if (File.Exists(path))
+                    OpenFile(path);
+            }
+        });
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        foreach (DocPage page in Pages.ToList())
+        {
+            if (!page.Dirty)
+                continue;
+            _tabs.SelectedTab = page;
+            if (!ConfirmSave(page))
+            {
+                e.Cancel = true;
+                break;
+            }
+        }
+
+        base.OnFormClosing(e);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab))
+        {
+            int count = _tabs.TabCount;
+            if (count > 1)
+            {
+                int step = keyData.HasFlag(Keys.Shift) ? count - 1 : 1;
+                _tabs.SelectedIndex = (_tabs.SelectedIndex + step) % count;
+            }
+            return true;
+        }
+
+        // The menu shows Ctrl+T for a new tab; Ctrl+N does the same.
+        if (keyData == (Keys.Control | Keys.N))
+        {
+            NewTab();
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void OnTabsMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button is not (MouseButtons.Middle or MouseButtons.Right))
+            return;
+
+        for (int i = 0; i < _tabs.TabCount; i++)
+        {
+            if (!_tabs.GetTabRect(i).Contains(e.Location))
+                continue;
+
+            if (e.Button == MouseButtons.Middle)
+            {
+                CloseTab(_tabs.TabPages[i]);
+            }
+            else
+            {
+                _tabs.SelectedIndex = i;
+                _tabMenu.Show(_tabs, e.Location);
+            }
+            return;
+        }
+    }
+
+    private DocPage AddPage()
+    {
+        var page = new DocPage();
+        page.Editor.SetWordWrap(_wordWrap);
+        page.Editor.Edited += (_, _) =>
+        {
+            if (!page.Dirty)
+            {
+                page.Dirty = true;
+                page.UpdateTitle();
+            }
+            if (page == Current && page.PreviewOn)
+            {
+                // Refresh the preview once typing pauses.
+                _previewTimer.Stop();
+                _previewTimer.Start();
+            }
+        };
+        page.Editor.SelectionChanged += (_, _) =>
+        {
+            if (page == Current)
+            {
+                _messageLabel.Text = "";
+                UpdatePosition();
+            }
+        };
+        _tabs.TabPages.Add(page);
+        return page;
+    }
+
+    private DocPage NewTab()
+    {
+        DocPage page = AddPage();
+        page.DisplayName = $"제목 없음 {++_untitledCount}";
+        page.UpdateTitle();
+        _tabs.SelectedTab = page;
+        UpdateUi();
+        return page;
+    }
+
+    private void OpenWithDialog()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "열기",
+            Multiselect = true,
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        foreach (string path in dialog.FileNames)
+            OpenFile(path);
+    }
+
+    private void OpenFile(string path)
+    {
+        LoadedText? loaded;
+        PeImage? peImage = null;
+        try
+        {
+            path = Path.GetFullPath(path);
+
+            if (FindTab(path) is { } open)
+            {
+                _tabs.SelectedTab = open;
+                return;
+            }
+
+            loaded = TextFile.Load(path);
+            if (loaded is null && PeImage.HasPeExtension(path))
+                peImage = PeImage.Read(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            ShowError($"파일을 열 수 없습니다.\n\n{path}\n\n{ex.Message}");
+            return;
+        }
+
+        // An untouched empty tab is replaced by the opened file.
+        DocPage? blank = _tabs.TabCount == 1 && Current is { FilePath: null, Dirty: false } only &&
+                         only.Editor.TextLength == 0 ? only : null;
+
+        if (loaded is null)
+        {
+            // Not a text file: shown as a hex dump, with the structure tree if it is a PE file.
+            var hex = new HexPage(path, peImage);
+            hex.View.PageChanged += (_, _) =>
+            {
+                if (_tabs.SelectedTab == hex)
+                    UpdateUi();
+            };
+            _tabs.TabPages.Add(hex);
+            _tabs.SelectedTab = hex;
+        }
+        else
+        {
+            DocPage page = AddPage();
+            page.FilePath = path;
+            page.DisplayName = Path.GetFileName(path);
+            page.Encoding = loaded.Encoding;
+            page.NewLine = loaded.NewLine;
+            page.Editor.LoadText(loaded.Text);
+            page.UpdateTitle();
+            _tabs.SelectedTab = page;
+        }
+
+        if (blank is not null)
+        {
+            _tabs.TabPages.Remove(blank);
+            blank.Dispose();
+        }
+        UpdateUi();
+    }
+
+    private bool Save(DocPage? page)
+    {
+        if (page is null)
+            return false;
+        if (page.FilePath is null)
+            return SaveAs(page);
+        return Write(page, page.FilePath);
+    }
+
+    private bool SaveAs(DocPage? page)
+    {
+        if (page is null)
+            return false;
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "다른 이름으로 저장",
+            Filter = "텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md|모든 파일 (*.*)|*.*",
+            FilterIndex = page.IsMarkdownFile ? 2 : 1,
+            DefaultExt = page.IsMarkdownFile ? "md" : "txt",
+            FileName = page.FilePath is null ? "" : Path.GetFileName(page.FilePath),
+            InitialDirectory = page.FilePath is null ? "" : Path.GetDirectoryName(page.FilePath) ?? "",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return false;
+
+        string path = Path.GetFullPath(dialog.FileName);
+        if (FindTab(path, except: page) is not null)
+        {
+            ShowError($"이 파일은 다른 탭에 열려 있습니다.\n\n{path}");
+            return false;
+        }
+
+        return Write(page, path);
+    }
+
+    private bool Write(DocPage page, string path)
+    {
+        Encoding written;
+        try
+        {
+            written = TextFile.Save(path, page.Editor.Text, page.Encoding, page.NewLine);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            ShowError($"파일을 저장할 수 없습니다.\n\n{path}\n\n{ex.Message}");
+            return false;
+        }
+
+        bool encodingChanged = !Equals(written, page.Encoding);
+        page.Encoding = written;
+        page.FilePath = path;
+        page.DisplayName = Path.GetFileName(path);
+        page.Dirty = false;
+        page.UpdateTitle();
+        if (!page.IsMarkdownFile)
+        {
+            page.Editor.MarkdownMode = false;
+            page.PreviewOn = false;
+        }
+        UpdateUi();
+        _messageLabel.Text = encodingChanged
+            ? "기존 인코딩으로 표현할 수 없는 문자가 있어 UTF-8로 저장했습니다."
+            : "저장했습니다.";
+        return true;
+    }
+
+    /// <summary>Asks about unsaved changes. Returns false if the user cancelled.</summary>
+    private bool ConfirmSave(DocPage page)
+    {
+        if (!page.Dirty)
+            return true;
+
+        DialogResult answer = MessageBox.Show(this,
+            $"{page.DisplayName}의 변경 내용을 저장하시겠습니까?", AppName,
+            MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        return answer switch
+        {
+            DialogResult.Yes => Save(page),
+            DialogResult.No => true,
+            _ => false,
+        };
+    }
+
+    private void CloseTab(TabPage? page)
+    {
+        if (page is null)
+            return;
+        _tabs.SelectedTab = page;
+        if (page is DocPage document && !ConfirmSave(document))
+            return;
+
+        int index = _tabs.TabPages.IndexOf(page);
+        _tabs.TabPages.Remove(page);
+        page.Dispose();
+
+        if (_tabs.TabCount == 0)
+            NewTab();
+        else
+            _tabs.SelectedIndex = Math.Min(index, _tabs.TabCount - 1);
+        UpdateUi();
+    }
+
+    private void ToggleMarkdown()
+    {
+        if (Current is not { } page)
+            return;
+
+        if (!page.IsMarkdownFile)
+        {
+            _messageLabel.Text = "Markdown 서식은 .md 파일에서만 사용할 수 있습니다.";
+            return;
+        }
+
+        page.Editor.MarkdownMode = !page.Editor.MarkdownMode;
+        UpdateUi();
+    }
+
+    private void ShowAbout()
+    {
+        using var about = new AboutForm();
+        about.ShowDialog(this);
+    }
+
+    private void TogglePreview()
+    {
+        if (Current is not { } page)
+            return;
+
+        if (!page.IsMarkdownFile)
+        {
+            _messageLabel.Text = "Markdown 미리 보기는 .md 파일에서만 사용할 수 있습니다.";
+            return;
+        }
+
+        page.PreviewOn = !page.PreviewOn;
+        UpdateUi();
+        page.Editor.Focus();
+    }
+
+    /// <summary>Shows or hides the preview panel for the current tab and renders its text.</summary>
+    private void SyncPreview()
+    {
+        _previewTimer.Stop();
+
+        DocPage? page = Current;
+        bool show = page is { PreviewOn: true, IsMarkdownFile: true };
+        _previewItem.Checked = show;
+        if (_split.Panel2Collapsed == show)
+        {
+            _split.Panel2Collapsed = !show;
+            if (show && !_splitPlaced)
+            {
+                _splitPlaced = true;
+                _split.SplitterDistance = _split.Width / 2;
+            }
+        }
+
+        if (show)
+            _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath));
+    }
+
+    private void ToggleWordWrap()
+    {
+        _wordWrap = !_wordWrap;
+        _wordWrapItem.Checked = _wordWrap;
+        foreach (DocPage page in Pages)
+            page.Editor.SetWordWrap(_wordWrap);
+    }
+
+    private void UpdateUi()
+    {
+        DocPage? page = Current;
+        HexPage? hex = _tabs.SelectedTab as HexPage;
+        string? name = page?.DisplayName ?? hex?.DisplayName;
+        Text = name is null ? AppTitle : $"{name} - {AppTitle}";
+        _markdownItem.Checked = page?.Editor.MarkdownMode == true;
+        _messageLabel.Text = "";
+        _modeLabel.Text = hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
+        _newLineLabel.Text = page is null ? "" : page.NewLine == "\n" ? "LF" : "CRLF";
+        _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding)
+            : hex is not null ? $"{hex.View.Length:N0} 바이트" : "";
+        UpdatePosition();
+        SyncPreview();
+    }
+
+    private void UpdatePosition()
+    {
+        if (_tabs.SelectedTab is HexPage hex)
+        {
+            _positionLabel.Text = hex.FieldCount is { } fields
+                ? $"{fields:N0}줄"
+                : $"페이지 {hex.View.PageIndex + 1:N0} / {hex.View.PageCount:N0}";
+            return;
+        }
+
+        if (Current is not { } page || !page.Editor.IsHandleCreated)
+        {
+            _positionLabel.Text = "";
+            return;
+        }
+
+        EditorBox editor = page.Editor;
+        int caret = editor.SelectionStart;
+        int line = editor.GetLineFromCharIndex(caret);
+        int column = caret - editor.GetFirstCharIndexFromLine(line);
+        _positionLabel.Text = $"줄 {line + 1}, 열 {column + 1}";
+    }
+
+    private void ShowError(string message)
+    {
+        MessageBox.Show(this, message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+}

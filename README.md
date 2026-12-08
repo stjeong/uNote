@@ -1,0 +1,96 @@
+# uNote
+
+텍스트 파일과 Markdown 파일을 탭으로 여는 Windows용 편집기입니다. 텍스트가 아닌 파일은 헥스 덤프로 보여 주고, 실행 파일(PE)은 구조를 해석해서 보여 줍니다.
+
+## 주요 기능
+
+### 텍스트 편집
+
+- 여러 파일을 탭으로 엽니다. 이미 열린 파일을 다시 열면 그 탭으로 이동합니다.
+- 파일을 여는 방법: 메뉴, 창으로 끌어다 놓기, 명령줄 인수(`uNote.exe a.txt b.md`).
+- 인코딩을 자동으로 판별하고, 저장할 때 같은 인코딩과 줄 바꿈 형식을 유지합니다.
+  - UTF-8, UTF-8 BOM, UTF-16 LE/BE(BOM), 그 밖에는 시스템 ANSI 코드 페이지(예: CP949)
+  - 줄 바꿈: CRLF 또는 LF
+  - 기존 인코딩으로 표현할 수 없는 문자가 있으면 UTF-8로 저장하고 상태 표시줄에 알립니다.
+- 붙여넣기는 항상 서식 없는 텍스트로 들어갑니다.
+- 자동 줄 바꿈을 켜고 끌 수 있습니다.
+- 저장하지 않은 탭은 제목에 `*`가 붙고, 닫을 때 저장할지 묻습니다.
+- 상태 표시줄에 커서 위치(줄, 열), 모드, 줄 바꿈 형식, 인코딩을 표시합니다.
+
+### Markdown
+
+`.md`, `.markdown` 파일에서 사용할 수 있습니다.
+
+- **Markdown 서식** (`Ctrl+Shift+M`): 편집기 안에서 원본 텍스트에 서식을 입혀 보여 줍니다. 제목, 굵게, 기울임, 취소선, 링크, 인라인 코드, 코드 블록, 인용, 목록, 표를 구분해서 표시합니다. `#`, `**` 같은 기호는 흐리게 남아 있으므로 텍스트는 그대로 Markdown 원본이고, 계속 편집할 수 있습니다.
+- **Markdown 미리 보기** (`Ctrl+Shift+P`): 편집기 오른쪽에 HTML로 렌더링한 결과를 보여 줍니다.
+  - 입력을 잠시 멈추면 자동으로 갱신되고, 스크롤 위치는 유지됩니다.
+  - 표, 작업 목록, 각주 등 Markdig 확장 문법을 지원합니다.
+  - 문서 폴더 기준의 상대 경로 이미지를 표시합니다.
+  - 링크는 기본 브라우저에서 열립니다. 문서 안의 스크립트는 실행되지 않습니다.
+
+### 헥스 보기
+
+NUL 바이트가 있는 등 텍스트로 볼 수 없는 파일은 읽기 전용 헥스 덤프로 엽니다.
+
+- 한 줄에 16바이트씩, 오프셋·16진수·문자를 함께 표시합니다.
+- 창 높이에 맞는 만큼을 한 페이지로 보여 주고, 현재 페이지만 파일에서 읽으므로 큰 파일도 바로 열립니다.
+- 이동: `PageUp`/`PageDown`, `Home`/`End`, 마우스 휠, 아래쪽의 처음/이전/다음/마지막 버튼
+- 페이지 번호나 16진수 오프셋을 입력하고 `Enter`를 누르면 그 위치로 이동합니다.
+
+### PE 파일 구조 보기
+
+`.exe`, `.dll`, `.sys` 파일이 올바른 PE 형식이면 왼쪽에 구조 트리가 함께 표시됩니다.
+
+- 트리: DOS 헤더, NT 헤더(Signature, File Header, Optional Header), 섹션 헤더, 각 섹션과 그 안의 데이터 디렉터리, 인증서 테이블
+- 노드를 선택하면 해당 부분을 필드 단위로 해석해서 파일 오프셋, 데이터, 설명, 값으로 보여 줍니다.
+  - 해석하는 항목: 헤더, Export, Import, Import Address Table, Delay Import, 리소스, 예외 테이블(x64), 재배치, 디버그 디렉터리, TLS, Load Config, CLR 헤더, 인증서
+  - 해석이 없는 부분은 그 범위만 헥스 덤프로 보여 줍니다.
+- 해석 목록에서 줄을 선택하고 `Ctrl+C`를 누르면 탭으로 구분된 텍스트로 복사됩니다.
+
+## 단축키
+
+| 키 | 동작 |
+| --- | --- |
+| `Ctrl+T`, `Ctrl+N` | 새 탭 |
+| `Ctrl+O` | 열기 |
+| `Ctrl+S` | 저장 |
+| `Ctrl+Shift+S` | 다른 이름으로 저장 |
+| `Ctrl+W` | 탭 닫기 |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | 다음 탭, 이전 탭 |
+| `Ctrl+Shift+M` | Markdown 서식 켜기/끄기 |
+| `Ctrl+Shift+P` | Markdown 미리 보기 켜기/끄기 |
+
+탭을 마우스 가운데 버튼으로 클릭하면 닫히고, 오른쪽 버튼으로 클릭하면 닫기 메뉴가 나옵니다.
+
+## 실행 환경
+
+- Windows 10 이상
+- [.NET 9 데스크톱 런타임](https://dotnet.microsoft.com/download/dotnet/9.0)
+- Markdown 미리 보기에는 [Microsoft Edge WebView2 런타임](https://developer.microsoft.com/microsoft-edge/webview2/)이 필요합니다. Windows 11에는 기본으로 들어 있습니다.
+
+고해상도 화면에서는 모니터별 DPI(PerMonitorV2)에 맞춰 표시되며, 배율이 다른 모니터로 창을 옮겨도 다시 맞춰집니다.
+
+## 빌드
+
+.NET 9 SDK 이상이 필요합니다.
+
+```
+dotnet build
+dotnet run --project src
+```
+
+## 프로젝트 구성
+
+| 파일 | 내용 |
+| --- | --- |
+| `src/MainForm.cs` | 주 창: 탭, 메뉴, 상태 표시줄, 파일 열기와 저장 |
+| `src/EditorBox.cs` | 텍스트 편집기와 Markdown 서식 적용 |
+| `src/MarkdownStyler.cs` | Markdown 서식 위치 분석 |
+| `src/PreviewPanel.cs` | Markdown 미리 보기(WebView2) |
+| `src/TextFile.cs` | 인코딩 판별, 텍스트 파일 읽기와 쓰기 |
+| `src/HexView.cs` | 헥스 덤프와 페이지 이동, PE 탭 |
+| `src/PeFile.cs` | PE 구조 읽기와 해석 |
+| `src/AboutForm.cs` | 정보 대화 상자 |
+| `src/uNote.ico` | 프로그램 아이콘 |
+
+사용한 라이브러리: [Markdig](https://github.com/xoofx/markdig), [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2)
