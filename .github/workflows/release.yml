@@ -1,0 +1,79 @@
+name: Release
+
+# Builds the zip and the MSIX package.
+# - Pushing a tag such as v1.2.3 also publishes them as a GitHub release. The tag has to match
+#   <Version> in src/uNote.csproj.
+# - A manual run only keeps them as artifacts of the run.
+#
+# Signing of the MSIX package:
+# - With the secrets MSIX_CERT_PFX_BASE64 (a .pfx file, Base64-encoded) and MSIX_CERT_PASSWORD,
+#   the package is signed with that certificate.
+# - Without them it is signed with a certificate made for the run, and the .cer file to trust
+#   is published next to it.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Check that the tag matches the project version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = ([xml](Get-Content src/uNote.csproj -Raw)).Project.PropertyGroup.Version |
+            Where-Object { $_ } | Select-Object -First 1
+          if ($env:TAG -ne "v$version") {
+            throw "The tag is $env:TAG, but src/uNote.csproj has version $version (expected tag v$version)."
+          }
+
+      - name: Build the zip and the MSIX package
+        shell: pwsh
+        env:
+          MSIX_CERT_PFX_BASE64: ${{ secrets.MSIX_CERT_PFX_BASE64 }}
+          MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+        run: |
+          if ($env:MSIX_CERT_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_CERT_PFX_BASE64))
+            try {
+              ./package/Build-Package.ps1 -CertificatePath $pfx
+            }
+            finally {
+              Remove-Item $pfx
+            }
+          }
+          else {
+            ./package/Build-Package.ps1 -SelfSign
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: uNote
+          path: artifacts/*
+          if-no-files-found: error
+
+      - name: Publish the GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $files = (Get-ChildItem artifacts -File).FullName
+          gh release create $env:TAG $files --title "uNote $($env:TAG.TrimStart('v'))" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }

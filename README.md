@@ -79,6 +79,33 @@ dotnet build
 dotnet run --project src
 ```
 
+## 릴리스
+
+`v1.2.3` 같은 태그를 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 빌드해서 GitHub Release에 두 파일을 올립니다. 태그는 `src/uNote.csproj`의 `<Version>`과 같아야 합니다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `uNote-<버전>-win-x64.zip` | 압축을 풀어 바로 실행합니다. .NET 9 데스크톱 런타임이 필요합니다. |
+| `uNote-<버전>-x64.msix` | 설치 패키지입니다. .NET 런타임이 들어 있습니다. |
+
+```
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+Actions 탭에서 직접 실행하면 릴리스는 만들지 않고 실행 결과의 아티팩트로만 남깁니다. 같은 파일을 로컬에서 만들려면 `./package/Build-Package.ps1 -SelfSign`을 실행합니다(Windows SDK 필요).
+
+### MSIX 서명
+
+MSIX는 PC가 신뢰하는 인증서로 서명되어 있어야 설치됩니다.
+
+- 저장소 시크릿 `MSIX_CERT_PFX_BASE64`(Base64로 인코딩한 `.pfx`)와 `MSIX_CERT_PASSWORD`가 있으면 그 인증서로 서명합니다.
+- 없으면 빌드할 때마다 새로 만든 자체 서명 인증서로 서명하고, `uNote-<버전>.cer`를 함께 올립니다. 이 경우 설치할 PC에서 관리자 권한으로 `.cer`를 먼저 신뢰해야 합니다.
+
+  ```
+  Import-Certificate -FilePath uNote-1.2.3.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+  ```
+
 ## 프로젝트 구성
 
 | 파일 | 내용 |
@@ -92,5 +119,7 @@ dotnet run --project src
 | `src/PeFile.cs` | PE 구조 읽기와 해석 |
 | `src/AboutForm.cs` | 정보 대화 상자 |
 | `src/uNote.ico` | 프로그램 아이콘 |
+| `package/` | MSIX 매니페스트와 로고, 릴리스 파일을 만드는 스크립트 |
+| `.github/workflows/release.yml` | 릴리스 워크플로 |
 
 사용한 라이브러리: [Markdig](https://github.com/xoofx/markdig), [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2)
