@@ -151,6 +151,7 @@ internal sealed class MainForm : Form
     {
         var file = new ToolStripMenuItem("파일(&F)");
         file.DropDownItems.Add(Item("새 탭(&T)", Keys.Control | Keys.T, () => NewTab()));
+        file.DropDownItems.Add(Item("새 창(&N)", Keys.Control | Keys.N, NewWindow));
         file.DropDownItems.Add(Item("열기(&O)...", Keys.Control | Keys.O, OpenWithDialog));
         file.DropDownItems.Add(Item("저장(&S)", Keys.Control | Keys.S, () => Save(Current)));
         file.DropDownItems.Add(Item("다른 이름으로 저장(&A)...", Keys.Control | Keys.Shift | Keys.S, () => SaveAs(Current)));
@@ -304,13 +305,6 @@ internal sealed class MainForm : Form
             return true;
         }
 
-        // The menu shows Ctrl+T for a new tab; Ctrl+N does the same.
-        if (keyData == (Keys.Control | Keys.N))
-        {
-            NewTab();
-            return true;
-        }
-
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
@@ -382,6 +376,22 @@ internal sealed class MainForm : Form
         _tabs.SelectedTab = page;
         UpdateUi();
         return page;
+    }
+
+    /// <summary>Starts another uNote window, as a separate process.</summary>
+    private void NewWindow()
+    {
+        try
+        {
+            if (Environment.ProcessPath is not { } program)
+                throw new IOException("실행 파일의 경로를 알 수 없습니다.");
+            using var process = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(program) { UseShellExecute = false });
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
+        {
+            ShowError($"새 창을 열 수 없습니다.\n\n{ex.Message}");
+        }
     }
 
     private void OpenWithDialog()
