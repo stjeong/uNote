@@ -70,6 +70,9 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
     private ToolStripMenuItem _wordWrapItem = null!;
+    private ToolStripMenuItem _updateItem = null!;
+    private readonly CancellationTokenSource _closed = new();
+    private bool _closingForUpdate;
     private bool _wordWrap = true;
     private int _untitledCount;
 
@@ -188,6 +191,9 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(_wordWrapItem);
 
         var help = new ToolStripMenuItem("도움말(&H)");
+        _updateItem = Item("최신 버전 업데이트(&U)...", Keys.None, CheckForUpdate);
+        help.DropDownItems.Add(_updateItem);
+        help.DropDownItems.Add(new ToolStripSeparator());
         help.DropDownItems.Add(Item("정보(&A)", Keys.None, ShowAbout));
 
         _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, help });
@@ -253,19 +259,32 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        // Before an update restarts the program, the unsaved changes have already been asked about.
+        if (!_closingForUpdate && !ConfirmSaveAll())
+            e.Cancel = true;
+
+        base.OnFormClosing(e);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        // Stops an update check or download that is still running.
+        _closed.Cancel();
+        base.OnFormClosed(e);
+    }
+
+    /// <summary>Asks about every tab with unsaved changes. Returns false if the user cancelled.</summary>
+    private bool ConfirmSaveAll()
+    {
         foreach (DocPage page in Pages.ToList())
         {
             if (!page.Dirty)
                 continue;
             _tabs.SelectedTab = page;
             if (!ConfirmSave(page))
-            {
-                e.Cancel = true;
-                break;
-            }
+                return false;
         }
-
-        base.OnFormClosing(e);
+        return true;
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -551,6 +570,89 @@ internal sealed class MainForm : Form
     {
         using var about = new AboutForm();
         about.ShowDialog(this);
+    }
+
+    private async void CheckForUpdate()
+    {
+        if (!_updateItem.Enabled)
+            return;
+
+        _updateItem.Enabled = false;
+        try
+        {
+            _messageLabel.Text = "최신 버전을 확인하는 중...";
+            ReleaseInfo latest = await Updater.GetLatestAsync(_closed.Token);
+            _messageLabel.Text = "";
+
+            if (latest.Version <= Updater.CurrentVersion)
+            {
+                MessageBox.Show(this, $"최신 버전을 사용하고 있습니다.\n\n현재 버전: {Updater.CurrentVersion}", AppName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string question = Updater.IsPackaged
+                ? "다운로드해서 설치하시겠습니까?"
+                : "다운로드해서 설치하시겠습니까?\n설치가 끝나면 uNote를 다시 시작합니다.";
+            if (MessageBox.Show(this,
+                    $"새 버전이 있습니다.\n\n현재 버전: {Updater.CurrentVersion}\n새 버전: {latest.Version}\n\n{question}",
+                    AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            var progress = new Progress<int>(percent => _messageLabel.Text = $"새 버전을 다운로드하는 중... {percent}%");
+            _messageLabel.Text = "새 버전을 다운로드하는 중...";
+            string file = await Updater.DownloadAsync(latest, progress, _closed.Token);
+            _messageLabel.Text = "";
+
+            if (Updater.IsPackaged)
+            {
+                // Windows installs a package itself, and closes the program when it needs to.
+                Updater.OpenInstaller(file);
+                return;
+            }
+
+            if (!ConfirmSaveAll())
+            {
+                _messageLabel.Text = "업데이트를 취소했습니다.";
+                return;
+            }
+
+            // The new process opens the files that are open now.
+            var openFiles = new List<string>();
+            foreach (TabPage tab in _tabs.TabPages)
+            {
+                string? path = tab switch
+                {
+                    DocPage page => page.FilePath,
+                    HexPage hex => hex.FilePath,
+                    _ => null,
+                };
+                if (path is not null)
+                    openFiles.Add(path);
+            }
+
+            Updater.ApplyZip(file, AppContext.BaseDirectory);
+            Updater.Restart(AppContext.BaseDirectory, openFiles);
+            _closingForUpdate = true;
+            Close();
+        }
+        catch (OperationCanceledException)
+        {
+            // The window was closed meanwhile.
+        }
+        catch (UpdateException ex)
+        {
+            if (!IsDisposed)
+            {
+                _messageLabel.Text = "";
+                ShowError(ex.Message);
+            }
+        }
+        finally
+        {
+            if (!IsDisposed)
+                _updateItem.Enabled = true;
+        }
     }
 
     private void TogglePreview()
