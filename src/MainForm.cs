@@ -402,8 +402,11 @@ internal sealed class MainForm : Form
             Multiselect = true,
             Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown",
         };
-        if (dialog.ShowDialog(this) != DialogResult.OK)
-            return;
+        using (new SlashFixer())
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+        }
 
         foreach (string path in dialog.FileNames)
             OpenFile(path);
@@ -554,8 +557,11 @@ internal sealed class MainForm : Form
             FileName = page.FilePath is null ? "" : Path.GetFileName(page.FilePath),
             InitialDirectory = page.FilePath is null ? "" : Path.GetDirectoryName(page.FilePath) ?? "",
         };
-        if (dialog.ShowDialog(this) != DialogResult.OK)
-            return false;
+        using (new SlashFixer())
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return false;
+        }
 
         string path = Path.GetFullPath(dialog.FileName);
         if (FindTab(path, except: page) is not null)
