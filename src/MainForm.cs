@@ -24,8 +24,29 @@ internal sealed class DocPage : TabPage
     public DocPage()
     {
         Padding = Padding.Empty;
-        UseVisualStyleBackColor = true;
+
+        // The editor is placed by hand, so that the margin does not depend on how WinForms scales padding.
+        BackColor = Editor.BackColor;
+        Editor.Dock = DockStyle.None;
         Controls.Add(Editor);
+    }
+
+    /// <summary>Space left of and above the text, in pixels at 100% scale.</summary>
+    private const int TextMargin = 10;
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        base.OnLayout(levent);
+
+        int margin = TextMargin * DeviceDpi / 96;
+        Size size = ClientSize;
+        Editor.Bounds = new Rectangle(margin, margin, Math.Max(0, size.Width - margin), Math.Max(0, size.Height - margin));
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        PerformLayout();
     }
 
     public bool IsMarkdownFile
@@ -54,7 +75,7 @@ internal sealed class MainForm : Form
     private static readonly string AppTitle = $"{AppName} {AboutForm.Version}";
 
     private readonly string[] _startupFiles;
-    private readonly TabControl _tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
+    private readonly ClosableTabControl _tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
     private readonly MenuStrip _menu = new();
     private readonly StatusStrip _status = new();
     private readonly ToolStripStatusLabel _messageLabel = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
@@ -115,6 +136,7 @@ internal sealed class MainForm : Form
                 BeginInvoke(() => content.Focus());
         };
         _tabs.MouseUp += OnTabsMouseUp;
+        _tabs.CloseRequested += page => CloseTab(page);
 
         // Docking is laid out from the last control added to the first.
         _split.Panel1.Controls.Add(_tabs);
