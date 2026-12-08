@@ -70,6 +70,7 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
     private ToolStripMenuItem _wordWrapItem = null!;
+    private ToolStripMenuItem _hexItem = null!;
     private ToolStripMenuItem _updateItem = null!;
     private readonly CancellationTokenSource _closed = new();
     private bool _closingForUpdate;
@@ -189,6 +190,9 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(_markdownItem);
         view.DropDownItems.Add(_previewItem);
         view.DropDownItems.Add(_wordWrapItem);
+        _hexItem = Item("HEX 덤프로 보기(&H)", Keys.None, ToggleHexDump);
+        view.DropDownItems.Add(new ToolStripSeparator());
+        view.DropDownItems.Add(_hexItem);
 
         var help = new ToolStripMenuItem("도움말(&H)");
         _updateItem = Item("최신 버전 업데이트(&U)...", Keys.None, CheckForUpdate);
@@ -335,6 +339,14 @@ internal sealed class MainForm : Form
 
     private DocPage AddPage()
     {
+        DocPage page = CreatePage();
+        _tabs.TabPages.Add(page);
+        return page;
+    }
+
+    /// <summary>Makes an editor tab that is not in the tab strip yet.</summary>
+    private DocPage CreatePage()
+    {
         var page = new DocPage();
         page.Editor.SetWordWrap(_wordWrap);
         page.Editor.Edited += (_, _) =>
@@ -359,7 +371,6 @@ internal sealed class MainForm : Form
                 UpdatePosition();
             }
         };
-        _tabs.TabPages.Add(page);
         return page;
     }
 
@@ -390,8 +401,7 @@ internal sealed class MainForm : Form
 
     private void OpenFile(string path)
     {
-        LoadedText? loaded;
-        PeImage? peImage = null;
+        TabPage tab;
         try
         {
             path = Path.GetFullPath(path);
@@ -402,9 +412,7 @@ internal sealed class MainForm : Form
                 return;
             }
 
-            loaded = TextFile.Load(path);
-            if (loaded is null && PeImage.HasPeExtension(path))
-                peImage = PeImage.Read(path);
+            tab = CreateTab(path, hexDump: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -416,35 +424,100 @@ internal sealed class MainForm : Form
         DocPage? blank = _tabs.TabCount == 1 && Current is { FilePath: null, Dirty: false } only &&
                          only.Editor.TextLength == 0 ? only : null;
 
-        if (loaded is null)
-        {
-            // Not a text file: shown as a hex dump, with the structure tree if it is a PE file.
-            var hex = new HexPage(path, peImage);
-            hex.View.PageChanged += (_, _) =>
-            {
-                if (_tabs.SelectedTab == hex)
-                    UpdateUi();
-            };
-            _tabs.TabPages.Add(hex);
-            _tabs.SelectedTab = hex;
-        }
-        else
-        {
-            DocPage page = AddPage();
-            page.FilePath = path;
-            page.DisplayName = Path.GetFileName(path);
-            page.Encoding = loaded.Encoding;
-            page.NewLine = loaded.NewLine;
-            page.Editor.LoadText(loaded.Text);
-            page.UpdateTitle();
-            _tabs.SelectedTab = page;
-        }
+        _tabs.TabPages.Add(tab);
+        _tabs.SelectedTab = tab;
 
         if (blank is not null)
         {
             _tabs.TabPages.Remove(blank);
             blank.Dispose();
         }
+        UpdateUi();
+    }
+
+    /// <summary>
+    /// Makes the tab for a file, without adding it to the tab strip. A text file gets an editor,
+    /// unless a hex dump is asked for. Other files get a hex dump, with the structure tree if it is a PE file.
+    /// </summary>
+    private TabPage CreateTab(string path, bool hexDump)
+    {
+        LoadedText? loaded = hexDump ? null : TextFile.Load(path);
+        if (loaded is null)
+        {
+            PeImage? peImage = !hexDump && PeImage.HasPeExtension(path) ? PeImage.Read(path) : null;
+            var hex = new HexPage(path, peImage) { ByRequest = hexDump };
+            hex.View.PageChanged += (_, _) =>
+            {
+                if (_tabs.SelectedTab == hex)
+                    UpdateUi();
+            };
+            return hex;
+        }
+
+        DocPage page = CreatePage();
+        page.FilePath = path;
+        page.DisplayName = Path.GetFileName(path);
+        page.Encoding = loaded.Encoding;
+        page.NewLine = loaded.NewLine;
+        page.Editor.LoadText(loaded.Text);
+        page.UpdateTitle();
+        return page;
+    }
+
+    /// <summary>Switches the current file between its usual view and a plain hex dump.</summary>
+    private void ToggleHexDump()
+    {
+        TabPage? tab = _tabs.SelectedTab;
+        string path;
+        bool hexDump;
+        switch (tab)
+        {
+            case DocPage { FilePath: null }:
+                _messageLabel.Text = "저장한 파일만 HEX 덤프로 볼 수 있습니다.";
+                return;
+
+            case DocPage page:
+                // The dump is read from the file, so changes have to be in it first.
+                if (page.Dirty)
+                {
+                    DialogResult answer = MessageBox.Show(this,
+                        $"HEX 덤프는 저장된 파일 내용을 보여 줍니다.\n{page.DisplayName}의 변경 내용을 저장하고 계속하시겠습니까?",
+                        AppName, MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+                    if (answer != DialogResult.OK || !Save(page))
+                        return;
+                }
+                path = page.FilePath!;
+                hexDump = true;
+                break;
+
+            case HexPage hex when hex.ByRequest || hex.IsPe:
+                path = hex.FilePath;
+                hexDump = !hex.ByRequest;
+                break;
+
+            case HexPage:
+                _messageLabel.Text = "텍스트 파일이 아니어서 HEX 덤프로만 볼 수 있습니다.";
+                return;
+
+            default:
+                return;
+        }
+
+        TabPage replacement;
+        try
+        {
+            replacement = CreateTab(path, hexDump);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            ShowError($"파일을 열 수 없습니다.\n\n{path}\n\n{ex.Message}");
+            return;
+        }
+
+        _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(tab), replacement);
+        _tabs.SelectedTab = replacement;
+        _tabs.TabPages.Remove(tab);
+        tab.Dispose();
         UpdateUi();
     }
 
@@ -708,6 +781,7 @@ internal sealed class MainForm : Form
         string? name = page?.DisplayName ?? hex?.DisplayName;
         Text = name is null ? AppTitle : $"{name} - {AppTitle}";
         _markdownItem.Checked = page?.Editor.MarkdownMode == true;
+        _hexItem.Checked = hex is { IsPe: false };
         _messageLabel.Text = "";
         _modeLabel.Text = hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
         _newLineLabel.Text = page is null ? "" : page.NewLine == "\n" ? "LF" : "CRLF";

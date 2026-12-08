@@ -322,6 +322,10 @@ internal sealed class HexPage : TabPage
     public string DisplayName { get; }
     public bool IsPe => _split is not null;
 
+    /// <summary>Whether the user asked for the dump of a file that would open as text or as a PE file.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool ByRequest { get; set; }
+
     // Interpreted view of the selected PE node. It takes the place of the dump when there is one.
     private readonly ListView? _fieldList;
     private IReadOnlyList<PeField> _fields = [];
