@@ -3,6 +3,13 @@ using System.Runtime.InteropServices;
 namespace uNote;
 
 /// <summary>
+/// What a search of an editor did. Forward it looked from the character at <paramref name="From"/> on,
+/// backward at what ends before it; if <paramref name="Wrapped"/>, it went on from the other end of the text.
+/// </summary>
+/// <param name="Found">Character index of the match, or -1.</param>
+internal readonly record struct TextFindResult(int Found, int From, bool Wrapped);
+
+/// <summary>
 /// Plain text editor. With <see cref="MarkdownMode"/> on, the same text is shown with
 /// Markdown formatting applied and stays editable; the text is always the Markdown source.
 /// </summary>
@@ -90,30 +97,41 @@ internal sealed class EditorBox : RichTextBox
     /// Selects the next (or previous) place where the text occurs, starting from the selection and
     /// going around the end of the text. Returns false if it occurs nowhere.
     /// </summary>
-    public bool FindNext(string text, RichTextBoxFinds options, bool backward)
+    public TextFindResult FindNext(string text, RichTextBoxFinds options, bool backward)
     {
         if (text.Length == 0)
-            return false;
+            return new TextFindResult(-1, 0, true);
 
-        int index;
+        int index, from;
+        bool wrapped = false;
         if (backward)
         {
-            index = SelectionStart > 0 ? Find(text, 0, SelectionStart, options | RichTextBoxFinds.Reverse) : -1;
+            from = SelectionStart;
+            index = from > 0 ? Find(text, 0, from, options | RichTextBoxFinds.Reverse) : -1;
             if (index < 0)
+            {
+                wrapped = true;
                 index = Find(text, 0, TextLength, options | RichTextBoxFinds.Reverse);
+            }
         }
         else
         {
-            int from = SelectionStart + SelectionLength;
+            from = SelectionStart + SelectionLength;
             index = from < TextLength ? Find(text, from, options) : -1;
             if (index < 0)
+            {
+                wrapped = true;
                 index = Find(text, 0, options);
+            }
         }
 
         if (index >= 0)
             ScrollToCaret();
-        return index >= 0;
+        return new TextFindResult(index, from, wrapped);
     }
+
+    /// <summary>Goes up with every change of the text, so that what was found before can be told to be out of date.</summary>
+    public int TextVersion { get; private set; }
 
     /// <summary>Whether the selection is an occurrence of the text.</summary>
     public bool SelectionMatches(string text, RichTextBoxFinds options)
@@ -233,6 +251,7 @@ internal sealed class EditorBox : RichTextBox
     protected override void OnTextChanged(EventArgs e)
     {
         base.OnTextChanged(e);
+        TextVersion++;
         if (_quiet > 0)
             return;
 

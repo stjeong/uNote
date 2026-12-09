@@ -43,6 +43,36 @@ internal sealed class HexView : Control
         ForeColor = SystemColors.WindowText;
         Dock = DockStyle.Fill;
         TabStop = true;
+
+        _scroll.Scroll += (_, e) =>
+        {
+            // Also while the thumb is dragged: the page under it is read and shown right away.
+            if (e.Type != ScrollEventType.EndScroll)
+                GoToPage(ScrollToPage(e.NewValue));
+        };
+        Controls.Add(_scroll);
+    }
+
+    // One step of the scroll bar is one page.
+    private readonly VScrollBar _scroll = new() { Dock = DockStyle.Right, SmallChange = 1, LargeChange = 1, TabStop = false };
+    private const int ScrollLimit = 1_000_000_000;
+
+    /// <summary>The scroll bar has fewer positions than a very large file has pages.</summary>
+    private long ScrollToPage(int value)
+    {
+        long last = PageCount - 1;
+        return last <= ScrollLimit ? value : (long)(value * ((double)last / ScrollLimit));
+    }
+
+    private void SyncScrollBar()
+    {
+        long last = PageCount - 1;
+        int maximum = (int)Math.Min(last, ScrollLimit);
+        int value = last <= ScrollLimit ? (int)PageIndex : (int)(PageIndex * ((double)ScrollLimit / last));
+
+        _scroll.Enabled = last > 0;
+        _scroll.Maximum = maximum;
+        _scroll.Value = Math.Clamp(value, 0, maximum);
     }
 
     /// <summary>Length in bytes of the part of the file that is shown, as of the last page read.</summary>
@@ -96,13 +126,13 @@ internal sealed class HexView : Control
     /// byte at its place in either pattern: the two differ where upper and lower case differ.
     /// Shows and highlights what was found. Returns its file offset, or -1.
     /// </summary>
-    public async Task<long> FindAsync(byte[] lower, byte[] upper, bool backward, CancellationToken cancel)
+    public async Task<HexFindResult> FindAsync(byte[] lower, byte[] upper, bool backward, CancellationToken cancel)
     {
         long start = _rangeStart;
         long end = _rangeStart + Length;
         int size = lower.Length;
         if (size == 0 || upper.Length != size || end - start < size)
-            return -1;
+            return new HexFindResult(-1, 0, true, start, start - 1);
 
         bool marked = _markStart >= start && _markStart < end;
         long from = backward
@@ -111,37 +141,47 @@ internal sealed class HexView : Control
         from = Math.Clamp(from, start - 1, end - size + 1);
 
         string path = _path;
-        long found = await Task.Run(() =>
+        HexFindResult result = await Task.Run(() =>
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long last = Math.Min(end, stream.Length) - size;   // the last place a match can start
             if (last < start)
-                return -1;
+                return new HexFindResult(-1, from, true, start, last);
 
             long at;
+            bool wrapped = false;
             if (backward)
             {
                 at = ScanBackward(stream, lower, upper, start, Math.Min(from, last), cancel);
                 if (at < 0)
+                {
+                    wrapped = true;
                     at = ScanBackward(stream, lower, upper, Math.Max(start, from + 1), last, cancel);
+                }
             }
             else
             {
                 at = ScanForward(stream, lower, upper, Math.Max(start, from), last, cancel);
                 if (at < 0)
+                {
+                    wrapped = true;
                     at = ScanForward(stream, lower, upper, start, Math.Min(from - 1, last), cancel);
+                }
             }
-            return at;
+            return new HexFindResult(at, from, wrapped, start, last);
         }, cancel);
 
-        if (found >= 0 && !IsDisposed)
+        if (result.Found >= 0 && !IsDisposed)
         {
-            _markStart = found;
+            _markStart = result.Found;
             _markLength = size;
-            GoToOffset(found);
+            GoToOffset(result.Found);
         }
-        return found;
+        return result;
     }
+
+    /// <summary>The part of the file that is shown: where it starts and how long it is.</summary>
+    public (long Start, long Length) Range => (_rangeStart, Length);
 
     private static bool Matches(ReadOnlySpan<byte> data, byte[] lower, byte[] upper)
     {
@@ -248,6 +288,7 @@ internal sealed class HexView : Control
         }
 
         _loaded = true;
+        SyncScrollBar();
         Invalidate();
         PageChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -258,6 +299,7 @@ internal sealed class HexView : Control
         Size sample = TextRenderer.MeasureText("0000000000", Font, Size.Empty, TextFlags);
         _charWidth = Math.Max(1, sample.Width / 10);
         _lineHeight = Math.Max(1, sample.Height + sample.Height / 8);
+        _scroll.Width = SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi);
         UpdateRows();
         Invalidate();
     }
@@ -438,6 +480,15 @@ internal sealed class HexView : Control
         return map;
     }
 }
+
+/// <summary>
+/// What a search of a hex dump did. It looked at the places from <paramref name="From"/> on, forward or
+/// backward; if <paramref name="Wrapped"/>, it went past the end and on from the other one.
+/// </summary>
+/// <param name="Found">File offset of the match, or -1.</param>
+/// <param name="First">The first place a match can start.</param>
+/// <param name="Last">The last place a match can start.</param>
+internal readonly record struct HexFindResult(long Found, long From, bool Wrapped, long First, long Last);
 
 /// <summary>
 /// A tab that shows a file that is not text: the hex dump, and page navigation below it.

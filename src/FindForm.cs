@@ -176,21 +176,26 @@ internal sealed class FindForm : Form
         return digits.Length == 0 || digits.Length % 2 != 0 ? null : Convert.FromHexString(digits.ToString());
     }
 
-    /// <summary>The line of bytes wraps at the width of the text box, and shows four lines at most.</summary>
+    /// <summary>The box of bytes is as high as its lines, four at most: more can be scrolled with the keys.</summary>
     private void LimitBytes()
     {
-        _bytes.MaximumSize = new Size(_findBox.Width, _bytes.Font.Height * 4);
+        int lines = _bytes.IsHandleCreated ? _bytes.GetLineFromCharIndex(_bytes.TextLength) + 1 : 1;
+        _bytes.Height = Math.Clamp(lines, 1, 4) * _bytes.Font.Height + 2;
     }
 
     // The bytes that the text to find stands for in the chosen encoding, as hex. Only for a hex dump.
-    private readonly Label _bytes = new()
+    // A read-only text box, so that the bytes can be selected and copied.
+    private readonly TextBox _bytes = new()
     {
-        AutoSize = true,
-        AutoEllipsis = true,
-        Anchor = AnchorStyles.Left,
+        ReadOnly = true,
+        Multiline = true,
+        WordWrap = true,
+        BorderStyle = BorderStyle.None,
+        TabStop = false,
+        Anchor = AnchorStyles.Left | AnchorStyles.Right,
         Font = new Font("Consolas", 9f),
+        BackColor = SystemColors.Control,
         ForeColor = SystemColors.GrayText,
-        UseMnemonic = false,
     };
 
     private Encoding SelectedEncoding() =>
@@ -208,6 +213,7 @@ internal sealed class FindForm : Form
         {
             _bytes.Text = _ascii.Checked ? "(ASCII로 나타낼 수 없는 문자가 있습니다)" : "(인코딩할 수 없는 문자가 있습니다)";
         }
+        LimitBytes();
     }
 
     protected override void OnFontChanged(EventArgs e)
@@ -262,6 +268,7 @@ internal sealed class FindForm : Form
         }
 
         Activate();
+        LimitBytes();
         _status.Text = "";
         TextBox box = HexSource ? _hexBox : _findBox;
         box.Focus();
@@ -276,9 +283,108 @@ internal sealed class FindForm : Form
             return;
 
         if (target is EditorBox editor)
-            _status.Text = editor.FindNext(_findBox.Text, Options, backward) ? "" : "찾는 내용이 없습니다.";
+        {
+            string text = _findBox.Text;
+            TextFindResult result = editor.FindNext(text, Options, backward);
+            _progress.Begin((editor, text, Options, editor.TextVersion), 0, editor.TextLength - text.Length);
+            _progress.Record(backward, backward ? result.From - 1 : result.From, result.Found, result.Wrapped, text.Length - 1);
+            _status.Text = result.Found < 0 ? "찾는 내용이 없습니다." : _progress.Describe(result.Found);
+        }
         else if (target is HexPage page)
+        {
             FindBytes(page, backward);
+        }
+    }
+
+    private readonly FindProgress _progress = new();
+
+    /// <summary>
+    /// Keeps count of the matches found so far for one thing searched for, and of how much has been
+    /// looked at. Once all of it has been, the count is the total.
+    /// </summary>
+    private sealed class FindProgress
+    {
+        private object? _key;
+        private long _low, _high;                               // the places where a match can start
+        private readonly SortedSet<long> _matches = [];
+        private readonly List<(long From, long To)> _seen = []; // sorted, not touching each other
+
+        /// <summary>Starts over unless the key is the same as last time: same place, same thing to find.</summary>
+        public void Begin(object key, long low, long high)
+        {
+            if (Equals(key, _key) && low == _low && high == _high)
+                return;
+
+            _key = key;
+            _low = low;
+            _high = high;
+            _matches.Clear();
+            _seen.Clear();
+        }
+
+        /// <summary>Notes what a search looked at and found.</summary>
+        /// <param name="from">The first place it looked at.</param>
+        /// <param name="slack">Places after a match that the next search skips: they count as looked at.</param>
+        public void Record(bool backward, long from, long found, bool wrapped, long slack)
+        {
+            if (found < 0)
+            {
+                See(_low, _high);
+                return;
+            }
+
+            _matches.Add(found);
+            if (backward)
+            {
+                if (wrapped)
+                {
+                    See(_low, from);
+                    See(found, _high);
+                }
+                else
+                {
+                    See(found, from);
+                }
+            }
+            else if (wrapped)
+            {
+                See(from, _high);
+                See(_low, found + slack);
+            }
+            else
+            {
+                See(from, found + slack);
+            }
+        }
+
+        private void See(long from, long to)
+        {
+            from = Math.Max(from, _low);
+            to = Math.Min(to, _high);
+            if (from > to)
+                return;
+
+            // Joined with every stretch it overlaps or touches.
+            for (int i = _seen.Count - 1; i >= 0; i--)
+            {
+                if (_seen[i].From <= to + 1 && _seen[i].To >= from - 1)
+                {
+                    from = Math.Min(from, _seen[i].From);
+                    to = Math.Max(to, _seen[i].To);
+                    _seen.RemoveAt(i);
+                }
+            }
+            _seen.Add((from, to));
+        }
+
+        private bool Complete => _seen.Count == 1 && _seen[0].From <= _low && _seen[0].To >= _high;
+
+        /// <summary>"2/3": the match is the second of the three known. Says so when there can be no more.</summary>
+        public string Describe(long found)
+        {
+            int rank = _matches.GetViewBetween(long.MinValue, found).Count;
+            return $"{rank:N0}/{_matches.Count:N0}{(Complete ? " (검색 완료)" : "")}";
+        }
     }
 
     private async void FindBytes(HexPage page, bool backward)
@@ -325,8 +431,12 @@ internal sealed class FindForm : Form
         _status.Text = "찾는 중...";
         try
         {
-            long found = await page.View.FindAsync(lower, upper, backward, search.Token);
-            _status.Text = found < 0 ? "찾는 내용이 없습니다." : $"오프셋 {found:X8}h";
+            HexFindResult result = await page.View.FindAsync(lower, upper, backward, search.Token);
+            _progress.Begin((page.View, Convert.ToHexString(lower), Convert.ToHexString(upper)), result.First, result.Last);
+            _progress.Record(backward, result.From, result.Found, result.Wrapped, slack: 0);
+            _status.Text = result.Found < 0
+                ? "찾는 내용이 없습니다."
+                : $"{_progress.Describe(result.Found)}  오프셋 {result.Found:X8}h";
         }
         catch (OperationCanceledException)
         {
