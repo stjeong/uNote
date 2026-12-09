@@ -130,6 +130,7 @@ internal sealed class MainForm : Form
             {
                 DocPage page => page.Editor,
                 HexPage hex => hex.View,
+                PdfPage pdf => pdf.Viewer,
                 _ => null,
             };
             if (content is not null)
@@ -161,6 +162,7 @@ internal sealed class MainForm : Form
             {
                 DocPage page => page.FilePath,
                 HexPage hex => hex.FilePath,
+                PdfPage pdf => pdf.FilePath,
                 _ => null,
             };
             if (tab != except && string.Equals(tabPath, path, StringComparison.OrdinalIgnoreCase))
@@ -327,6 +329,13 @@ internal sealed class MainForm : Form
             return true;
         }
 
+        // The menu shows Ctrl+W for closing a tab; Ctrl+F4 does the same.
+        if (keyData == (Keys.Control | Keys.F4))
+        {
+            CloseTab(_tabs.SelectedTab);
+            return true;
+        }
+
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
@@ -422,7 +431,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|PDF (*.pdf)|*.pdf",
         };
         using (new SlashFixer())
         {
@@ -476,6 +485,9 @@ internal sealed class MainForm : Form
     /// </summary>
     private TabPage CreateTab(string path, bool hexDump)
     {
+        if (!hexDump && PdfPage.IsPdf(path))
+            return new PdfPage(path);
+
         LoadedText? loaded = hexDump ? null : TextFile.Load(path);
         if (loaded is null)
         {
@@ -522,6 +534,11 @@ internal sealed class MainForm : Form
                         return;
                 }
                 path = page.FilePath!;
+                hexDump = true;
+                break;
+
+            case PdfPage pdf:
+                path = pdf.FilePath;
                 hexDump = true;
                 break;
 
@@ -736,6 +753,7 @@ internal sealed class MainForm : Form
                 {
                     DocPage page => page.FilePath,
                     HexPage hex => hex.FilePath,
+                    PdfPage pdf => pdf.FilePath,
                     _ => null,
                 };
                 if (path is not null)
@@ -816,15 +834,17 @@ internal sealed class MainForm : Form
     {
         DocPage? page = Current;
         HexPage? hex = _tabs.SelectedTab as HexPage;
-        string? name = page?.DisplayName ?? hex?.DisplayName;
+        PdfPage? pdf = _tabs.SelectedTab as PdfPage;
+        string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName;
         Text = name is null ? AppTitle : $"{name} - {AppTitle}";
         _markdownItem.Checked = page?.Editor.MarkdownMode == true;
         _hexItem.Checked = hex is { IsPe: false };
         _messageLabel.Text = "";
-        _modeLabel.Text = hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
+        _modeLabel.Text = pdf is not null ? "PDF" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
         _newLineLabel.Text = page is null ? "" : page.NewLine == "\n" ? "LF" : "CRLF";
         _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding)
-            : hex is not null ? $"{hex.View.Length:N0} 바이트" : "";
+            : hex is not null ? $"{hex.View.Length:N0} 바이트"
+            : pdf is not null ? $"{pdf.Length:N0} 바이트" : "";
         UpdatePosition();
         SyncPreview();
     }

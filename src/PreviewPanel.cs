@@ -70,11 +70,7 @@ internal sealed class PreviewPanel : Panel
     {
         try
         {
-            // The default user data folder is next to the exe, which may not be writable.
-            string userData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "uNote", "WebView2");
-            CoreWebView2Environment environment = await CoreWebView2Environment.CreateAsync(null, userData);
-            await _web.EnsureCoreWebView2Async(environment);
+            await _web.EnsureCoreWebView2Async(await WebEnvironment.GetAsync());
 
             CoreWebView2 core = _web.CoreWebView2;
             core.Settings.AreDevToolsEnabled = false;
