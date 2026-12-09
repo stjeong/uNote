@@ -673,9 +673,13 @@ internal sealed class MainForm : Form
         page.Dispose();
 
         if (_tabs.TabCount == 0)
-            NewTab();
-        else
-            _tabs.SelectedIndex = Math.Min(index, _tabs.TabCount - 1);
+        {
+            // Closing the last tab closes the window. Every window is its own process, so that ends with it.
+            Close();
+            return;
+        }
+
+        _tabs.SelectedIndex = Math.Min(index, _tabs.TabCount - 1);
         UpdateUi();
     }
 
