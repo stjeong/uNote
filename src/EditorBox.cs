@@ -86,6 +86,88 @@ internal sealed class EditorBox : RichTextBox
         }
     }
 
+    /// <summary>
+    /// Selects the next (or previous) place where the text occurs, starting from the selection and
+    /// going around the end of the text. Returns false if it occurs nowhere.
+    /// </summary>
+    public bool FindNext(string text, RichTextBoxFinds options, bool backward)
+    {
+        if (text.Length == 0)
+            return false;
+
+        int index;
+        if (backward)
+        {
+            index = SelectionStart > 0 ? Find(text, 0, SelectionStart, options | RichTextBoxFinds.Reverse) : -1;
+            if (index < 0)
+                index = Find(text, 0, TextLength, options | RichTextBoxFinds.Reverse);
+        }
+        else
+        {
+            int from = SelectionStart + SelectionLength;
+            index = from < TextLength ? Find(text, from, options) : -1;
+            if (index < 0)
+                index = Find(text, 0, options);
+        }
+
+        if (index >= 0)
+            ScrollToCaret();
+        return index >= 0;
+    }
+
+    /// <summary>Whether the selection is an occurrence of the text.</summary>
+    public bool SelectionMatches(string text, RichTextBoxFinds options)
+    {
+        if (text.Length == 0 || SelectionLength != text.Length)
+            return false;
+
+        int start = SelectionStart;
+        int index = Find(text, start, start + text.Length, options | RichTextBoxFinds.NoHighlight);
+        return index == start;
+    }
+
+    /// <summary>Replaces every occurrence of the text. Returns how many were replaced.</summary>
+    public int ReplaceAll(string text, string replacement, RichTextBoxFinds options)
+    {
+        if (text.Length == 0 || ReadOnly)
+            return 0;
+
+        int count = 0;
+        var scroll = new Point();
+        SendMessage(Handle, EM_GETSCROLLPOS, 0, ref scroll);
+        SendMessage(Handle, WM_SETREDRAW, 0, 0);
+        _quiet++;
+        try
+        {
+            int from = 0;
+            while (from <= TextLength)
+            {
+                int index = Find(text, from, options);
+                if (index < 0)
+                    break;
+                SelectedText = replacement;
+                from = index + replacement.Length;
+                count++;
+            }
+        }
+        finally
+        {
+            _quiet--;
+            SendMessage(Handle, EM_SETSCROLLPOS, 0, ref scroll);
+            SendMessage(Handle, WM_SETREDRAW, 1, 0);
+            Invalidate();
+        }
+
+        if (count > 0)
+        {
+            // Reported once for all the changes.
+            if (_markdownMode)
+                Restyle();
+            Edited?.Invoke(this, EventArgs.Empty);
+        }
+        return count;
+    }
+
     public void PastePlain()
     {
         if (!ReadOnly && Clipboard.ContainsText())

@@ -80,7 +80,139 @@ internal sealed class HexView : Control
         _rangeStart = Math.Max(0, start);
         _rangeLimit = Math.Max(0, length);
         _offset = 0;
+        _markStart = -1;
         LoadPage();
+    }
+
+    // The bytes found last, highlighted in the dump. File offset, or -1 for none.
+    private long _markStart = -1;
+    private int _markLength;
+    private static readonly Color MarkColor = Color.FromArgb(255, 224, 110);
+    private const int SearchChunk = 1 << 20;
+
+    /// <summary>
+    /// Looks for bytes in the part of the file that is shown, starting after (or before) the last
+    /// match, or else at the current page, and going around the end. A byte matches if it equals the
+    /// byte at its place in either pattern: the two differ where upper and lower case differ.
+    /// Shows and highlights what was found. Returns its file offset, or -1.
+    /// </summary>
+    public async Task<long> FindAsync(byte[] lower, byte[] upper, bool backward, CancellationToken cancel)
+    {
+        long start = _rangeStart;
+        long end = _rangeStart + Length;
+        int size = lower.Length;
+        if (size == 0 || upper.Length != size || end - start < size)
+            return -1;
+
+        bool marked = _markStart >= start && _markStart < end;
+        long from = backward
+            ? (marked ? _markStart - 1 : Math.Min(end, Offset + _count) - size)
+            : (marked ? _markStart + 1 : Offset);
+        from = Math.Clamp(from, start - 1, end - size + 1);
+
+        string path = _path;
+        long found = await Task.Run(() =>
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long last = Math.Min(end, stream.Length) - size;   // the last place a match can start
+            if (last < start)
+                return -1;
+
+            long at;
+            if (backward)
+            {
+                at = ScanBackward(stream, lower, upper, start, Math.Min(from, last), cancel);
+                if (at < 0)
+                    at = ScanBackward(stream, lower, upper, Math.Max(start, from + 1), last, cancel);
+            }
+            else
+            {
+                at = ScanForward(stream, lower, upper, Math.Max(start, from), last, cancel);
+                if (at < 0)
+                    at = ScanForward(stream, lower, upper, start, Math.Min(from - 1, last), cancel);
+            }
+            return at;
+        }, cancel);
+
+        if (found >= 0 && !IsDisposed)
+        {
+            _markStart = found;
+            _markLength = size;
+            GoToOffset(found);
+        }
+        return found;
+    }
+
+    private static bool Matches(ReadOnlySpan<byte> data, byte[] lower, byte[] upper)
+    {
+        for (int i = 0; i < lower.Length; i++)
+        {
+            if (data[i] != lower[i] && data[i] != upper[i])
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>The first match that starts at a file offset from <paramref name="low"/> to <paramref name="high"/>, or -1.</summary>
+    private static long ScanForward(FileStream stream, byte[] lower, byte[] upper, long low, long high, CancellationToken cancel)
+    {
+        int size = lower.Length;
+        var buffer = new byte[Math.Max(SearchChunk, size * 2)];
+        long position = low;
+        while (position <= high)
+        {
+            cancel.ThrowIfCancellationRequested();
+            int wanted = (int)Math.Min(buffer.Length, high + size - position);
+            stream.Seek(position, SeekOrigin.Begin);
+            int read = stream.ReadAtLeast(buffer.AsSpan(0, wanted), wanted, throwOnEndOfStream: false);
+            if (read < size)
+                break;
+
+            ReadOnlySpan<byte> data = buffer.AsSpan(0, read);
+            int candidates = read - size + 1;
+            for (int i = 0; i < candidates; i++)
+            {
+                int next = data[i..candidates].IndexOfAny(lower[0], upper[0]);
+                if (next < 0)
+                    break;
+                i += next;
+                if (Matches(data[i..], lower, upper))
+                    return position + i;
+            }
+            position += candidates;
+        }
+        return -1;
+    }
+
+    /// <summary>The last match that starts at a file offset from <paramref name="low"/> to <paramref name="high"/>, or -1.</summary>
+    private static long ScanBackward(FileStream stream, byte[] lower, byte[] upper, long low, long high, CancellationToken cancel)
+    {
+        int size = lower.Length;
+        var buffer = new byte[Math.Max(SearchChunk, size * 2)];
+        long top = high;   // the highest start not looked at yet
+        while (top >= low)
+        {
+            cancel.ThrowIfCancellationRequested();
+            long position = Math.Max(low, top + size - buffer.Length);
+            int wanted = (int)(top + size - position);
+            stream.Seek(position, SeekOrigin.Begin);
+            int read = stream.ReadAtLeast(buffer.AsSpan(0, wanted), wanted, throwOnEndOfStream: false);
+            if (read < size)
+                break;
+
+            ReadOnlySpan<byte> data = buffer.AsSpan(0, read);
+            for (int i = read - size; i >= 0; i--)
+            {
+                int previous = data[..(i + 1)].LastIndexOfAny(lower[0], upper[0]);
+                if (previous < 0)
+                    break;
+                i = previous;
+                if (Matches(data[i..], lower, upper))
+                    return position + i;
+            }
+            top = position - 1;
+        }
+        return -1;
     }
 
     private void LoadPage()
@@ -200,6 +332,23 @@ internal sealed class HexView : Control
         for (int start = 0; start < _count; start += BytesPerRow, y += _lineHeight)
         {
             int end = Math.Min(start + BytesPerRow, _count);
+
+            // The match found last, behind both the hex digits and the characters.
+            if (_markStart >= 0)
+            {
+                using var mark = new SolidBrush(MarkColor);
+                for (int i = start; i < end; i++)
+                {
+                    long at = Offset + i;
+                    if (at < _markStart || at >= _markStart + _markLength)
+                        continue;
+
+                    int column = i - start;
+                    bool joined = column < BytesPerRow - 1 && at + 1 < _markStart + _markLength;
+                    g.FillRectangle(mark, hexLeft + column * 3 * _charWidth, y, (joined ? 3 : 2) * _charWidth, _lineHeight);
+                    g.FillRectangle(mark, textLeft + column * _charWidth, y, _charWidth, _lineHeight);
+                }
+            }
 
             line.Clear();
             for (int i = start; i < end; i++)
@@ -372,6 +521,7 @@ internal sealed class HexPage : TabPage
         if (image is not null)
         {
             var tree = new TreeView { Dock = DockStyle.Fill, HideSelection = false, BorderStyle = BorderStyle.None };
+            _tree = tree;
             TreeNode root = ToTreeNode(image.Root);
             tree.Nodes.Add(root);
             root.Expand();
@@ -391,6 +541,18 @@ internal sealed class HexPage : TabPage
         dump.Controls.Add(View);
         dump.Controls.Add(_navigation);
         SizeBoxes();
+    }
+
+    private readonly TreeView? _tree;
+
+    /// <summary>
+    /// Makes the dump visible for a search. A PE node that is shown as a table of fields has no dump
+    /// on screen: the node of the whole file is selected in its place.
+    /// </summary>
+    public void ShowDump()
+    {
+        if (_fieldList is { Visible: true } && _tree is { Nodes.Count: > 0 })
+            _tree.SelectedNode = _tree.Nodes[0];
     }
 
     private void ShowNode(PeImage image, PeNode node)

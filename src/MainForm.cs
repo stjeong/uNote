@@ -131,6 +131,7 @@ internal sealed class MainForm : Form
                 DocPage page => page.Editor,
                 HexPage hex => hex.View,
                 PdfPage pdf => pdf.Viewer,
+                SqlitePage sqlite => sqlite.QueryBox,
                 _ => null,
             };
             if (content is not null)
@@ -163,6 +164,7 @@ internal sealed class MainForm : Form
                 DocPage page => page.FilePath,
                 HexPage hex => hex.FilePath,
                 PdfPage pdf => pdf.FilePath,
+                SqlitePage sqlite => sqlite.FilePath,
                 _ => null,
             };
             if (tab != except && string.Equals(tabPath, path, StringComparison.OrdinalIgnoreCase))
@@ -195,6 +197,8 @@ internal sealed class MainForm : Form
         edit.DropDownItems.AddRange(new ToolStripItem[]
         {
             undo, redo, new ToolStripSeparator(), cut, copy, paste, new ToolStripSeparator(), selectAll,
+            new ToolStripSeparator(),
+            Item("찾기 및 바꾸기(&F)...", Keys.Control | Keys.F, ShowFind),
         });
         edit.DropDownOpening += (_, _) =>
         {
@@ -329,6 +333,13 @@ internal sealed class MainForm : Form
             return true;
         }
 
+        // Repeats the search of the find window, also while that is closed.
+        if (keyData is Keys.F3 or (Keys.Shift | Keys.F3) && FindTarget() is not null && _find is { HasText: true })
+        {
+            _find.Find(backward: keyData.HasFlag(Keys.Shift));
+            return true;
+        }
+
         // The menu shows Ctrl+W for closing a tab; Ctrl+F4 does the same.
         if (keyData == (Keys.Control | Keys.F4))
         {
@@ -431,7 +442,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|PDF (*.pdf)|*.pdf",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3",
         };
         using (new SlashFixer())
         {
@@ -487,6 +498,8 @@ internal sealed class MainForm : Form
     {
         if (!hexDump && PdfPage.IsPdf(path))
             return new PdfPage(path);
+        if (!hexDump && SqlitePage.IsDatabase(path))
+            return new SqlitePage(path);
 
         LoadedText? loaded = hexDump ? null : TextFile.Load(path);
         if (loaded is null)
@@ -539,6 +552,11 @@ internal sealed class MainForm : Form
 
             case PdfPage pdf:
                 path = pdf.FilePath;
+                hexDump = true;
+                break;
+
+            case SqlitePage sqlite:
+                path = sqlite.FilePath;
                 hexDump = true;
                 break;
 
@@ -698,6 +716,28 @@ internal sealed class MainForm : Form
         UpdateUi();
     }
 
+    private FindForm? _find;
+
+    private void ShowFind()
+    {
+        if (FindTarget() is null)
+        {
+            _messageLabel.Text = "찾기는 텍스트 편집 탭과 HEX 덤프 탭에서만 사용할 수 있습니다.";
+            return;
+        }
+
+        _find ??= new FindForm(FindTarget);
+        _find.Open(this);
+    }
+
+    /// <summary>What the find window searches in the current tab: an editor, a hex dump, or nothing.</summary>
+    private object? FindTarget() => _tabs.SelectedTab switch
+    {
+        DocPage page => page.Editor,
+        HexPage hex => hex,
+        _ => null,
+    };
+
     private void ShowAbout()
     {
         using var about = new AboutForm();
@@ -758,6 +798,7 @@ internal sealed class MainForm : Form
                     DocPage page => page.FilePath,
                     HexPage hex => hex.FilePath,
                     PdfPage pdf => pdf.FilePath,
+                    SqlitePage sqlite => sqlite.FilePath,
                     _ => null,
                 };
                 if (path is not null)
@@ -839,16 +880,18 @@ internal sealed class MainForm : Form
         DocPage? page = Current;
         HexPage? hex = _tabs.SelectedTab as HexPage;
         PdfPage? pdf = _tabs.SelectedTab as PdfPage;
-        string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName;
+        SqlitePage? sqlite = _tabs.SelectedTab as SqlitePage;
+        string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName ?? sqlite?.DisplayName;
         Text = name is null ? AppTitle : $"{name} - {AppTitle}";
         _markdownItem.Checked = page?.Editor.MarkdownMode == true;
         _hexItem.Checked = hex is { IsPe: false };
         _messageLabel.Text = "";
-        _modeLabel.Text = pdf is not null ? "PDF" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
+        _modeLabel.Text = pdf is not null ? "PDF" : sqlite is not null ? "SQLite" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
         _newLineLabel.Text = page is null ? "" : page.NewLine == "\n" ? "LF" : "CRLF";
         _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding)
             : hex is not null ? $"{hex.View.Length:N0} 바이트"
-            : pdf is not null ? $"{pdf.Length:N0} 바이트" : "";
+            : pdf is not null ? $"{pdf.Length:N0} 바이트"
+            : sqlite is not null ? $"{sqlite.Length:N0} 바이트" : "";
         UpdatePosition();
         SyncPreview();
     }
