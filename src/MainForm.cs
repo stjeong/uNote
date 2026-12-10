@@ -21,6 +21,27 @@ internal sealed class DocPage : TabPage
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool PreviewOn { get; set; }
 
+    /// <summary>Write time and size of the file when it was last read or written here. Null if there is no file.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public (DateTime Written, long Length)? FileStamp { get; set; }
+    /// <summary>A changed stamp seen at the last check. The file is reloaded once it is seen twice, so not in the middle of a write.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public (DateTime Written, long Length)? PendingStamp { get; set; }
+
+    /// <summary>The stamp of the file as it is now, or null if it cannot be read.</summary>
+    public static (DateTime Written, long Length)? ReadStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? (info.LastWriteTimeUtc, info.Length) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     public DocPage()
     {
         Padding = Padding.Empty;
@@ -93,12 +114,15 @@ internal sealed class MainForm : Form
     private readonly ToolStripStatusLabel _positionLabel = new();
     private readonly ToolStripStatusLabel _modeLabel = new();
     private readonly ToolStripStatusLabel _newLineLabel = new();
+    private readonly ContextMenuStrip _newLineMenu = new();
     private readonly ToolStripStatusLabel _encodingLabel = new();
     private readonly ContextMenuStrip _tabMenu = new();
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Panel2Collapsed = true };
     private readonly PreviewPanel _preview = new() { Dock = DockStyle.Fill };
     private readonly System.Windows.Forms.Timer _previewTimer = new() { Interval = 300 };
     private readonly Button _previewButton = new() { Visible = false, TabStop = false, FlatStyle = FlatStyle.System };
+    private readonly System.Windows.Forms.Timer _watchTimer = new() { Interval = 1000 };
+    private bool _askingReload;
     private bool _splitPlaced;
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
@@ -134,6 +158,11 @@ internal sealed class MainForm : Form
             label.Padding = new Padding(6, 0, 6, 0);
         }
 
+        // The line break label opens a menu with the other kind of line break.
+        _newLineLabel.Click += (_, _) => ShowNewLineMenu();
+        _newLineLabel.MouseEnter += (_, _) => _status.Cursor = Cursors.Hand;
+        _newLineLabel.MouseLeave += (_, _) => _status.Cursor = Cursors.Default;
+
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabs.SelectedIndexChanged += (_, _) =>
         {
@@ -144,6 +173,7 @@ internal sealed class MainForm : Form
                 HexPage hex => hex.View,
                 PdfPage pdf => pdf.Viewer,
                 SqlitePage sqlite => sqlite.QueryBox,
+                PfxPage pfx => pfx.FocusTarget,
                 _ => null,
             };
             if (content is not null)
@@ -166,6 +196,8 @@ internal sealed class MainForm : Form
         // Ctrl+Shift+P pressed while the preview has the focus does not reach the menu.
         _preview.ToggleRequested += () => BeginInvoke(TogglePreview);
         _previewTimer.Tick += (_, _) => SyncPreview();
+        _watchTimer.Tick += (_, _) => CheckFileChanged();
+        _watchTimer.Start();
         Controls.Add(_split);
         Controls.Add(_status);
         Controls.Add(_menu);
@@ -187,6 +219,7 @@ internal sealed class MainForm : Form
                 HexPage hex => hex.FilePath,
                 PdfPage pdf => pdf.FilePath,
                 SqlitePage sqlite => sqlite.FilePath,
+                PfxPage pfx => pfx.FilePath,
                 _ => null,
             };
             if (tab != except && string.Equals(tabPath, path, StringComparison.OrdinalIgnoreCase))
@@ -467,7 +500,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
         };
         using (new SlashFixer())
         {
@@ -544,6 +577,8 @@ internal sealed class MainForm : Form
             return new PdfPage(path);
         if (!hexDump && SqlitePage.IsDatabase(path))
             return new SqlitePage(path);
+        if (!hexDump && PfxPage.IsPfx(path))
+            return new PfxPage(path);
 
         LoadedText? loaded = hexDump ? null : TextFile.Load(path);
         if (loaded is null)
@@ -564,8 +599,98 @@ internal sealed class MainForm : Form
         page.Encoding = loaded.Encoding;
         page.NewLine = loaded.NewLine;
         page.Editor.LoadText(loaded.Text);
+        page.FileStamp = DocPage.ReadStamp(path);
         page.UpdateTitle();
         return page;
+    }
+
+    /// <summary>
+    /// Looks whether the file of the current tab was changed by another program. Without edits here it is
+    /// read again at once; with edits the user is asked first.
+    /// </summary>
+    private void CheckFileChanged()
+    {
+        if (_askingReload || Current is not { FilePath: { } path } page)
+            return;
+
+        // A file that is gone or cannot be read is left alone: the text here is all there is.
+        if (DocPage.ReadStamp(path) is not { } now || now == page.FileStamp)
+        {
+            page.PendingStamp = null;
+            return;
+        }
+        if (now != page.PendingStamp)
+        {
+            page.PendingStamp = now;
+            return;
+        }
+
+        if (page.Dirty)
+        {
+            // The question waits until the window is in front.
+            if (ActiveForm is null)
+                return;
+
+            _askingReload = true;
+            DialogResult answer;
+            try
+            {
+                answer = MessageBox.Show(this,
+                    $"다른 프로그램이 파일을 변경했습니다.\n\n{path}\n\n다시 불러오시겠습니까? 여기서 편집한 내용은 사라집니다.",
+                    AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+            }
+            finally
+            {
+                _askingReload = false;
+            }
+
+            if (answer != DialogResult.Yes)
+            {
+                // Not asked again until the file changes once more.
+                page.FileStamp = DocPage.ReadStamp(path) ?? now;
+                page.PendingStamp = null;
+                return;
+            }
+            if (page.IsDisposed || page.FilePath != path)
+                return;
+        }
+
+        Reload(page, path);
+    }
+
+    private void Reload(DocPage page, string path)
+    {
+        (DateTime, long)? stamp = DocPage.ReadStamp(path);
+        LoadedText? loaded;
+        try
+        {
+            loaded = TextFile.Load(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Probably still being written: tried again at the next check.
+            return;
+        }
+
+        page.FileStamp = stamp;
+        page.PendingStamp = null;
+        if (loaded is null)
+        {
+            if (page == Current)
+                _messageLabel.Text = "파일이 변경되었지만 텍스트가 아니어서 다시 불러오지 않았습니다.";
+            return;
+        }
+
+        page.Encoding = loaded.Encoding;
+        page.NewLine = loaded.NewLine;
+        page.Editor.ReloadText(loaded.Text);
+        page.Dirty = false;
+        page.UpdateTitle();
+        if (page == Current)
+        {
+            UpdateUi();
+            _messageLabel.Text = "파일이 변경되어 다시 불러왔습니다.";
+        }
     }
 
     /// <summary>Switches the current file between its usual view and a plain hex dump.</summary>
@@ -601,6 +726,11 @@ internal sealed class MainForm : Form
 
             case SqlitePage sqlite:
                 path = sqlite.FilePath;
+                hexDump = true;
+                break;
+
+            case PfxPage pfx:
+                path = pfx.FilePath;
                 hexDump = true;
                 break;
 
@@ -692,6 +822,8 @@ internal sealed class MainForm : Form
         if (!string.Equals(page.FilePath, path, StringComparison.OrdinalIgnoreCase))
             RecentFiles.Add(path);
         page.FilePath = path;
+        page.FileStamp = DocPage.ReadStamp(path);
+        page.PendingStamp = null;
         page.DisplayName = Path.GetFileName(path);
         page.Dirty = false;
         page.UpdateTitle();
@@ -844,6 +976,7 @@ internal sealed class MainForm : Form
                     HexPage hex => hex.FilePath,
                     PdfPage pdf => pdf.FilePath,
                     SqlitePage sqlite => sqlite.FilePath,
+                    PfxPage pfx => pfx.FilePath,
                     _ => null,
                 };
                 if (path is not null)
@@ -930,6 +1063,32 @@ internal sealed class MainForm : Form
         _previewButton.Bounds = new Rectangle(_split.Panel1.ClientSize.Width - width, 0, width, height);
     }
 
+    /// <summary>Shows the menu above the line break label, with the kind of line break the document does not use.</summary>
+    private void ShowNewLineMenu()
+    {
+        if (Current is not { } page)
+            return;
+
+        string other = page.NewLine == "\n" ? "\r\n" : "\n";
+        _newLineMenu.Items.Clear();
+        _newLineMenu.Items.Add(other == "\n" ? "LF" : "CRLF", null, (_, _) => SetNewLine(page, other));
+        Rectangle bounds = _newLineLabel.Bounds;
+        _newLineMenu.Show(_status, new Point(bounds.Left, bounds.Top), ToolStripDropDownDirection.AboveRight);
+    }
+
+    /// <summary>Changes the line breaks the document is saved with. The text in the editor is the same either way.</summary>
+    private void SetNewLine(DocPage page, string newLine)
+    {
+        if (page.IsDisposed || page.NewLine == newLine)
+            return;
+
+        page.NewLine = newLine;
+        page.Dirty = true;
+        page.UpdateTitle();
+        if (page == Current)
+            UpdateUi();
+    }
+
     private void ToggleWordWrap()
     {
         _wordWrap = !_wordWrap;
@@ -944,17 +1103,20 @@ internal sealed class MainForm : Form
         HexPage? hex = _tabs.SelectedTab as HexPage;
         PdfPage? pdf = _tabs.SelectedTab as PdfPage;
         SqlitePage? sqlite = _tabs.SelectedTab as SqlitePage;
-        string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName ?? sqlite?.DisplayName;
+        PfxPage? pfx = _tabs.SelectedTab as PfxPage;
+        string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName ?? sqlite?.DisplayName ?? pfx?.DisplayName;
         Text = name is null ? AppTitle : $"{name} - {AppTitle}";
         _markdownItem.Checked = page?.Editor.MarkdownMode == true;
         _hexItem.Checked = hex is { IsPe: false };
         _messageLabel.Text = "";
-        _modeLabel.Text = pdf is not null ? "PDF" : sqlite is not null ? "SQLite" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
-        _newLineLabel.Text = page is null ? "" : page.NewLine == "\n" ? "LF" : "CRLF";
+        _modeLabel.Text = pdf is not null ? "PDF" : pfx is not null ? "PFX" : sqlite is not null ? "SQLite" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
+        _newLineLabel.Text = page is null ? "" : (page.NewLine == "\n" ? "LF" : "CRLF") + " ▾";
+        _newLineLabel.ToolTipText = page is null ? "" : "줄 바꿈 형식 변경";
         _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding)
             : hex is not null ? $"{hex.View.Length:N0} 바이트"
             : pdf is not null ? $"{pdf.Length:N0} 바이트"
-            : sqlite is not null ? $"{sqlite.Length:N0} 바이트" : "";
+            : sqlite is not null ? $"{sqlite.Length:N0} 바이트"
+            : pfx is not null ? $"{pfx.Length:N0} 바이트" : "";
         UpdatePosition();
         SyncPreview();
     }

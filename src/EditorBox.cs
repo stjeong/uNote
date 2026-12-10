@@ -76,6 +76,37 @@ internal sealed class EditorBox : RichTextBox
         }
     }
 
+    /// <summary>
+    /// Replaces the whole text like <see cref="LoadText"/>, but leaves the caret, the selection and the
+    /// scroll position where they were (as far as the new text reaches).
+    /// </summary>
+    public void ReloadText(string text)
+    {
+        if (!IsHandleCreated)
+        {
+            LoadText(text);
+            return;
+        }
+
+        int start = SelectionStart;
+        int length = SelectionLength;
+        Point scroll = default;
+        SendMessage(Handle, EM_GETSCROLLPOS, 0, ref scroll);
+        SendMessage(Handle, WM_SETREDRAW, 0, 0);
+        try
+        {
+            LoadText(text);
+            start = Math.Min(start, TextLength);
+            Select(start, Math.Min(length, TextLength - start));
+            SendMessage(Handle, EM_SETSCROLLPOS, 0, ref scroll);
+        }
+        finally
+        {
+            SendMessage(Handle, WM_SETREDRAW, 1, 0);
+            Invalidate();
+        }
+    }
+
     public void SetWordWrap(bool wrap)
     {
         if (WordWrap == wrap)
