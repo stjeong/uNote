@@ -59,6 +59,17 @@ internal sealed class DocPage : TabPage
         }
     }
 
+    private static readonly HashSet<string> XmlExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".xml", ".xsd", ".xsl", ".xslt", ".xaml", ".config", ".csproj", ".vbproj", ".fsproj", ".vcxproj",
+        ".props", ".targets", ".resx", ".svg", ".manifest", ".nuspec", ".appxmanifest", ".wsdl", ".plist",
+    };
+
+    public bool IsXmlFile => XmlExtensions.Contains(Path.GetExtension(FilePath ?? ""));
+
+    /// <summary>Whether the file has a preview (Ctrl+Shift+P).</summary>
+    public bool HasPreview => IsMarkdownFile || IsXmlFile;
+
     public void UpdateTitle()
     {
         Text = (Dirty ? "*" : "") + DisplayName;
@@ -87,6 +98,7 @@ internal sealed class MainForm : Form
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Panel2Collapsed = true };
     private readonly PreviewPanel _preview = new() { Dock = DockStyle.Fill };
     private readonly System.Windows.Forms.Timer _previewTimer = new() { Interval = 300 };
+    private readonly Button _previewButton = new() { Visible = false, TabStop = false, FlatStyle = FlatStyle.System };
     private bool _splitPlaced;
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
@@ -143,6 +155,16 @@ internal sealed class MainForm : Form
         // Docking is laid out from the last control added to the first.
         _split.Panel1.Controls.Add(_tabs);
         _split.Panel2.Controls.Add(_preview);
+
+        // The preview button lies over the right end of the tab strip.
+        _split.Panel1.Controls.Add(_previewButton);
+        _previewButton.BringToFront();
+        _previewButton.Click += (_, _) => TogglePreview();
+        _previewButton.FontChanged += (_, _) => PlacePreviewButton();
+        _split.Panel1.Resize += (_, _) => PlacePreviewButton();
+        DpiChanged += (_, _) => BeginInvoke(PlacePreviewButton);
+        // Ctrl+Shift+P pressed while the preview has the focus does not reach the menu.
+        _preview.ToggleRequested += () => BeginInvoke(TogglePreview);
         _previewTimer.Tick += (_, _) => SyncPreview();
         Controls.Add(_split);
         Controls.Add(_status);
@@ -179,6 +201,9 @@ internal sealed class MainForm : Form
         file.DropDownItems.Add(Item("새 탭(&T)", Keys.Control | Keys.T, () => NewTab()));
         file.DropDownItems.Add(Item("새 창(&N)", Keys.Control | Keys.N, NewWindow));
         file.DropDownItems.Add(Item("열기(&O)...", Keys.Control | Keys.O, OpenWithDialog));
+        var recent = new ToolStripMenuItem("최근 열어본 파일(&R)");
+        file.DropDownItems.Add(recent);
+        file.DropDownOpening += (_, _) => FillRecent(recent);
         file.DropDownItems.Add(Item("저장(&S)", Keys.Control | Keys.S, () => Save(Current)));
         file.DropDownItems.Add(Item("다른 이름으로 저장(&A)...", Keys.Control | Keys.Shift | Keys.S, () => SaveAs(Current)));
         file.DropDownItems.Add(new ToolStripSeparator());
@@ -212,7 +237,7 @@ internal sealed class MainForm : Form
 
         // These stay enabled for every file: a disabled item would let its shortcut through to the editor.
         _markdownItem = Item("Markdown 서식(&M)", Keys.Control | Keys.Shift | Keys.M, ToggleMarkdown);
-        _previewItem = Item("Markdown 미리 보기(&P)", Keys.Control | Keys.Shift | Keys.P, TogglePreview);
+        _previewItem = Item("미리 보기(&P)", Keys.Control | Keys.Shift | Keys.P, TogglePreview);
         _wordWrapItem = Item("자동 줄 바꿈(&W)", Keys.None, ToggleWordWrap);
         _wordWrapItem.Checked = _wordWrap;
         var view = new ToolStripMenuItem("보기(&V)");
@@ -442,7 +467,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3",
         };
         using (new SlashFixer())
         {
@@ -452,6 +477,23 @@ internal sealed class MainForm : Form
 
         foreach (string path in dialog.FileNames)
             OpenFile(path);
+    }
+
+    /// <summary>Lists the files opened lately that still exist under the menu item.</summary>
+    private void FillRecent(ToolStripMenuItem recent)
+    {
+        while (recent.DropDownItems.Count > 0)
+            recent.DropDownItems[0].Dispose();
+
+        List<string> paths = RecentFiles.ForMenu();
+        for (int i = 0; i < paths.Count; i++)
+        {
+            string path = paths[i];
+            // The first nine get their number as the access key. "&" in a path is doubled to show as itself.
+            string number = i < 9 ? $"&{i + 1}" : $"{i + 1}";
+            recent.DropDownItems.Add(new ToolStripMenuItem($"{number}  {path.Replace("&", "&&")}", null, (_, _) => OpenFile(path)));
+        }
+        recent.Enabled = paths.Count > 0;
     }
 
     private void OpenFile(string path)
@@ -464,10 +506,12 @@ internal sealed class MainForm : Form
             if (FindTab(path) is { } open)
             {
                 _tabs.SelectedTab = open;
+                RecentFiles.Add(path);
                 return;
             }
 
             tab = CreateTab(path, hexDump: false);
+            RecentFiles.Add(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -608,9 +652,9 @@ internal sealed class MainForm : Form
         using var dialog = new SaveFileDialog
         {
             Title = "다른 이름으로 저장",
-            Filter = "텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md|모든 파일 (*.*)|*.*",
-            FilterIndex = page.IsMarkdownFile ? 2 : 1,
-            DefaultExt = page.IsMarkdownFile ? "md" : "txt",
+            Filter = "텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md|XML (*.xml)|*.xml|모든 파일 (*.*)|*.*",
+            FilterIndex = page.IsMarkdownFile ? 2 : page.IsXmlFile ? 4 : 1,
+            DefaultExt = page.IsMarkdownFile ? "md" : page.IsXmlFile ? "xml" : "txt",
             FileName = page.FilePath is null ? "" : Path.GetFileName(page.FilePath),
             InitialDirectory = page.FilePath is null ? "" : Path.GetDirectoryName(page.FilePath) ?? "",
         };
@@ -645,15 +689,16 @@ internal sealed class MainForm : Form
 
         bool encodingChanged = !Equals(written, page.Encoding);
         page.Encoding = written;
+        if (!string.Equals(page.FilePath, path, StringComparison.OrdinalIgnoreCase))
+            RecentFiles.Add(path);
         page.FilePath = path;
         page.DisplayName = Path.GetFileName(path);
         page.Dirty = false;
         page.UpdateTitle();
         if (!page.IsMarkdownFile)
-        {
             page.Editor.MarkdownMode = false;
+        if (!page.HasPreview)
             page.PreviewOn = false;
-        }
         UpdateUi();
         _messageLabel.Text = encodingChanged
             ? "기존 인코딩으로 표현할 수 없는 문자가 있어 UTF-8로 저장했습니다."
@@ -834,9 +879,9 @@ internal sealed class MainForm : Form
         if (Current is not { } page)
             return;
 
-        if (!page.IsMarkdownFile)
+        if (!page.HasPreview)
         {
-            _messageLabel.Text = "Markdown 미리 보기는 .md 파일에서만 사용할 수 있습니다.";
+            _messageLabel.Text = "미리 보기는 .md, XML 파일에서만 사용할 수 있습니다.";
             return;
         }
 
@@ -851,7 +896,7 @@ internal sealed class MainForm : Form
         _previewTimer.Stop();
 
         DocPage? page = Current;
-        bool show = page is { PreviewOn: true, IsMarkdownFile: true };
+        bool show = page is { PreviewOn: true, HasPreview: true };
         _previewItem.Checked = show;
         if (_split.Panel2Collapsed == show)
         {
@@ -863,8 +908,26 @@ internal sealed class MainForm : Form
             }
         }
 
+        PlacePreviewButton();
+
         if (show)
-            _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath));
+            _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath), page.IsXmlFile);
+    }
+
+    /// <summary>Shows the preview button at the right end of the tab strip, if the current file has a preview.</summary>
+    private void PlacePreviewButton()
+    {
+        DocPage? page = Current;
+        bool has = page is { HasPreview: true };
+        _previewButton.Visible = has;
+        if (!has)
+            return;
+
+        _previewButton.Text = page!.PreviewOn ? "preview 닫기" : "preview";
+        Size size = TextRenderer.MeasureText(_previewButton.Text, _previewButton.Font);
+        int width = size.Width + 16 * DeviceDpi / 96;
+        int height = _tabs.TabCount > 0 ? _tabs.GetTabRect(0).Bottom : size.Height;
+        _previewButton.Bounds = new Rectangle(_split.Panel1.ClientSize.Width - width, 0, width, height);
     }
 
     private void ToggleWordWrap()

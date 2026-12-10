@@ -26,8 +26,21 @@ internal sealed class PreviewPanel : Panel
     private object? _shownDocument;
     private string? _mappedFolder;
 
+    /// <summary>Ctrl+Shift+P was pressed while the preview had the focus.</summary>
+    public event Action? ToggleRequested;
+
     public PreviewPanel()
     {
+        // Keys pressed inside the web view do not reach the form, except that the control reports
+        // those pressed with Ctrl or Alt through KeyDown.
+        _web.KeyDown += (_, e) =>
+        {
+            if (e.KeyData == (Keys.Control | Keys.Shift | Keys.P))
+            {
+                e.Handled = true;
+                ToggleRequested?.Invoke();
+            }
+        };
         Controls.Add(_web);
         Controls.Add(_message);
     }
@@ -37,7 +50,8 @@ internal sealed class PreviewPanel : Panel
     /// object, and goes back to the top when it changes.
     /// </summary>
     /// <param name="folder">Folder that relative links in the Markdown refer to.</param>
-    public async Task ShowAsync(object document, string markdown, string? folder)
+    /// <param name="xml">The text is XML, shown as an indented outline of its tags, and not Markdown.</param>
+    public async Task ShowAsync(object document, string markdown, string? folder, bool xml = false)
     {
         int request = ++_request;
         _ready ??= InitializeAsync();
@@ -59,7 +73,7 @@ internal sealed class PreviewPanel : Panel
 
         var payload = new
         {
-            html = Markdown.ToHtml(markdown, Pipeline),
+            html = xml ? XmlOutline.ToHtml(markdown) : Markdown.ToHtml(markdown, Pipeline),
             reset = !ReferenceEquals(document, _shownDocument),
         };
         _shownDocument = document;
@@ -169,6 +183,20 @@ internal sealed class PreviewPanel : Panel
               img { max-width: 100%; }
               li.task-list-item { list-style: none; }
               li.task-list-item input { margin: 0 0.4em 0 -1.4em; }
+              .xml { font-family: Consolas, "Malgun Gothic", monospace; font-size: 14px; line-height: 1.5;
+                     white-space: nowrap; }
+              .xml .x-e .x-e, .xml .x-e .x-c, .xml .x-e .x-i
+                { margin-left: 0.5em; padding-left: 1.5em; border-left: 1px dotted #c8d1da; }
+              .x-p { color: #6e7781; }
+              .x-n { color: #116329; font-weight: 600; }
+              .x-a { color: #953800; }
+              .x-v { color: #0a3069; }
+              .x-t { color: #1f2328; }
+              .x-d { color: #6639ba; white-space: pre; }
+              .x-c { color: #8c959f; white-space: pre; }
+              .x-i { color: #8250df; }
+              .x-err { margin: 0 0 12px; padding: 8px 12px; color: #82071e; background: #ffebe9;
+                       border: 1px solid #ff8182; border-radius: 6px; }
             </style>
             </head>
             <body>
