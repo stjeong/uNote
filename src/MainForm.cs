@@ -581,6 +581,10 @@ internal sealed class MainForm : Form
         }
         RecentFiles.Add(path);
 
+        // The new file is shown the way the tab was: with the preview beside it, or as the preview alone.
+        if (tab is DocPage { PreviewOn: true, HasPreview: true } before && replacement is DocPage { HasPreview: true } after)
+            (after.PreviewOn, after.PreviewOnly) = (true, before.PreviewOnly);
+
         _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(tab), replacement);
         _tabs.SelectedTab = replacement;
         _tabs.TabPages.Remove(tab);

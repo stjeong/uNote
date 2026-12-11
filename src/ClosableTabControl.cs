@@ -3,7 +3,10 @@ using System.Drawing.Drawing2D;
 
 namespace uNote;
 
-/// <summary>A tab control that shows a close button ("x") next to the title of every tab.</summary>
+/// <summary>
+/// A tab control that shows a close button ("x") next to the title of every tab, and lets a tab be
+/// dragged along the strip to another position.
+/// </summary>
 [DesignerCategory("Code")]
 internal sealed class ClosableTabControl : TabControl
 {
@@ -16,6 +19,11 @@ internal sealed class ClosableTabControl : TabControl
 
     private int _hot = -1;
     private int _pressed = -1;
+
+    // Dragging a tab to another position.
+    private TabPage? _dragPage;
+    private Point _dragStart;
+    private bool _dragging;
 
     /// <summary>The close button of a tab was clicked.</summary>
     public event Action<TabPage>? CloseRequested;
@@ -114,7 +122,66 @@ internal sealed class ClosableTabControl : TabControl
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+
+        // Set by pressing a tab and cleared when the button is let go, or the mouse capture is lost.
+        if (_dragPage is not null)
+        {
+            if (!_dragging)
+            {
+                // A drag starts once the mouse has moved far enough to not be a click.
+                Size slack = SystemInformation.DragSize;
+                if (Math.Abs(e.X - _dragStart.X) < slack.Width && Math.Abs(e.Y - _dragStart.Y) < slack.Height)
+                    return;
+                _dragging = true;
+                Capture = true;
+            }
+            DragTo(e.X);
+            return;
+        }
+
         SetHot(ButtonAt(e.Location));
+    }
+
+    /// <summary>Moves the dragged tab, one place at a time, until it is under the mouse.</summary>
+    private void DragTo(int x)
+    {
+        // At most once past every other tab.
+        for (int step = TabCount; step > 0 && _dragPage is not null; step--)
+        {
+            int from = TabPages.IndexOf(_dragPage);
+            if (from < 0)
+            {
+                _dragPage = null;
+                return;
+            }
+
+            // The tab trades places with a neighbour when the mouse has left it on that side, and only if
+            // it then reaches the mouse. Otherwise tabs of different widths would trade back and forth.
+            Rectangle rect = GetTabRect(from);
+            int to;
+            if (from + 1 < TabCount && x >= rect.Right && x >= rect.Left + GetTabRect(from + 1).Width)
+                to = from + 1;
+            else if (from > 0 && x < rect.Left && x < rect.Right - GetTabRect(from - 1).Width)
+                to = from - 1;
+            else
+                return;
+            TabPage other = TabPages[to];
+            TabPages[to] = _dragPage;
+            TabPages[from] = other;
+            SelectedIndex = to;
+            Invalidate();
+            Update();
+        }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture)
+        {
+            _dragPage = null;
+            _dragging = false;
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -132,6 +199,22 @@ internal sealed class ClosableTabControl : TabControl
             _pressed = ButtonAt(e.Location);
             if (_pressed >= 0)
                 Invalidate(Rectangle.Inflate(ButtonRect(_pressed), 1, 1));
+
+            // Pressing a tab outside its close button may be the start of dragging it.
+            _dragPage = null;
+            _dragging = false;
+            if (_pressed < 0)
+            {
+                for (int i = 0; i < TabCount; i++)
+                {
+                    if (GetTabRect(i).Contains(e.Location))
+                    {
+                        _dragPage = TabPages[i];
+                        _dragStart = e.Location;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -140,6 +223,16 @@ internal sealed class ClosableTabControl : TabControl
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left)
             return;
+
+        bool dragged = _dragging;
+        _dragPage = null;
+        _dragging = false;
+        if (dragged)
+        {
+            Capture = false;
+            _pressed = -1;
+            return;
+        }
 
         int pressed = _pressed;
         _pressed = -1;
