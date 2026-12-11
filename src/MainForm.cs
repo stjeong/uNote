@@ -745,17 +745,19 @@ internal sealed class MainForm : Form
             return;
         }
 
-        // An untouched empty tab is replaced by the opened file.
-        DocPage? blank = _tabs.TabCount == 1 && Current is { FilePath: null, Dirty: false } only &&
-                         only.Editor.TextLength == 0 ? only : null;
-
-        _tabs.TabPages.Add(tab);
-        _tabs.SelectedTab = tab;
-
-        if (blank is not null)
+        // The file takes the place of the current tab when that is an untitled tab with nothing in it.
+        // Of several files opened at once only the first does: the current tab is its file after that.
+        if (_tabs.SelectedTab is DocPage { FilePath: null } blank && blank.Editor.TextLength == 0)
         {
+            _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(blank), tab);
+            _tabs.SelectedTab = tab;
             _tabs.TabPages.Remove(blank);
             blank.Dispose();
+        }
+        else
+        {
+            _tabs.TabPages.Add(tab);
+            _tabs.SelectedTab = tab;
         }
         UpdateUi();
     }
