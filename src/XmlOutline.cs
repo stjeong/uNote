@@ -29,13 +29,16 @@ internal static class XmlOutline
         try
         {
             using var reader = XmlReader.Create(new StringReader(xml), settings);
+            var position = (IXmlLineInfo)reader;
+            // The line in the text each tag comes from, counted from 0, for scrolling the preview with the editor.
+            string Line() => $" data-line=\"{Math.Max(0, position.LineNumber - 1)}\"";
             while (reader.Read())
             {
                 switch (reader.NodeType)
                 {
                     case XmlNodeType.Element:
                         bool empty = reader.IsEmptyElement;
-                        html.Append("<div class=\"x-e\"><span class=\"x-p\">&lt;</span><span class=\"x-n\">")
+                        html.Append("<div class=\"x-e\"").Append(Line()).Append("><span class=\"x-p\">&lt;</span><span class=\"x-n\">")
                             .Append(Encode(reader.Name)).Append("</span>");
                         while (reader.MoveToNextAttribute())
                         {
@@ -56,7 +59,7 @@ internal static class XmlOutline
                         break;
 
                     case XmlNodeType.EndElement:
-                        html.Append("<span class=\"x-p\">&lt;/</span><span class=\"x-n\">").Append(Encode(reader.Name))
+                        html.Append("<span class=\"x-p\"").Append(Line()).Append(">&lt;/</span><span class=\"x-n\">").Append(Encode(reader.Name))
                             .Append("</span><span class=\"x-p\">&gt;</span></div>");
                         depth--;
                         break;
@@ -71,12 +74,12 @@ internal static class XmlOutline
                         break;
 
                     case XmlNodeType.Comment:
-                        html.Append("<div class=\"x-c\">&lt;!--").Append(Encode(reader.Value)).Append("--&gt;</div>");
+                        html.Append("<div class=\"x-c\"").Append(Line()).Append(">&lt;!--").Append(Encode(reader.Value)).Append("--&gt;</div>");
                         break;
 
                     case XmlNodeType.XmlDeclaration:
                     case XmlNodeType.ProcessingInstruction:
-                        html.Append("<div class=\"x-i\">&lt;?").Append(Encode(reader.Name)).Append(' ')
+                        html.Append("<div class=\"x-i\"").Append(Line()).Append(">&lt;?").Append(Encode(reader.Name)).Append(' ')
                             .Append(Encode(reader.Value)).Append("?&gt;</div>");
                         break;
 

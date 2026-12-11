@@ -88,8 +88,20 @@ internal sealed class DocPage : TabPage
 
     public bool IsXmlFile => XmlExtensions.Contains(Path.GetExtension(FilePath ?? ""));
 
+    public bool IsJsonFile
+    {
+        get
+        {
+            string extension = Path.GetExtension(FilePath ?? "").ToLowerInvariant();
+            return extension is ".json" or ".jsonc" or ".geojson";
+        }
+    }
+
+    /// <summary>Whether the text can be laid out again by the format button.</summary>
+    public bool HasFormat => IsXmlFile || IsJsonFile;
+
     /// <summary>Whether the file has a preview (Ctrl+Shift+P).</summary>
-    public bool HasPreview => IsMarkdownFile || IsXmlFile;
+    public bool HasPreview => IsMarkdownFile || IsXmlFile || IsJsonFile;
 
     public void UpdateTitle()
     {
@@ -123,6 +135,10 @@ internal sealed class MainForm : Form
     private readonly Button _previewButton = new() { Visible = false, TabStop = false, FlatStyle = FlatStyle.System };
     private readonly System.Windows.Forms.Timer _watchTimer = new() { Interval = 1000 };
     private bool _askingReload;
+    private readonly System.Windows.Forms.Timer _scrollTimer = new() { Interval = 50 };
+    /// <summary>Top line of the editor that the preview was last scrolled to. NaN: the preview has to be scrolled again.</summary>
+    private double _syncedLine = double.NaN;
+    private readonly Button _formatButton = new() { Text = "format", Visible = false, TabStop = false, FlatStyle = FlatStyle.System };
     private bool _splitPlaced;
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
@@ -189,13 +205,27 @@ internal sealed class MainForm : Form
         // The preview button lies over the right end of the tab strip.
         _split.Panel1.Controls.Add(_previewButton);
         _previewButton.BringToFront();
+        _split.Panel1.Controls.Add(_formatButton);
+        _formatButton.BringToFront();
+        _formatButton.Click += (_, _) => FormatText();
         _previewButton.Click += (_, _) => TogglePreview();
         _previewButton.FontChanged += (_, _) => PlacePreviewButton();
+        _formatButton.FontChanged += (_, _) => PlacePreviewButton();
         _split.Panel1.Resize += (_, _) => PlacePreviewButton();
         DpiChanged += (_, _) => BeginInvoke(PlacePreviewButton);
         // Ctrl+Shift+P pressed while the preview has the focus does not reach the menu.
         _preview.ToggleRequested += () => BeginInvoke(TogglePreview);
         _previewTimer.Tick += (_, _) => SyncPreview();
+        _scrollTimer.Tick += (_, _) => SyncPreviewScroll();
+        _preview.LineScrolled += line =>
+        {
+            // The preview was scrolled by the user: the editor follows, and that is not sent back.
+            if (Current is { PreviewOn: true, HasPreview: true } page)
+            {
+                page.Editor.ScrollToLine(line);
+                _syncedLine = page.Editor.TopLine;
+            }
+        };
         _watchTimer.Tick += (_, _) => CheckFileChanged();
         _watchTimer.Start();
         Controls.Add(_split);
@@ -303,6 +333,40 @@ internal sealed class MainForm : Form
         return new ToolStripMenuItem(text, null, (_, _) => action()) { ShortcutKeyDisplayString = shortcutText };
     }
 
+    /// <summary>Smallest window size, in pixels at 100% scale.</summary>
+    private static readonly Size SmallestSize = new(600, 400);
+
+    /// <summary>Sets the smallest window size for the current DPI. Set outright each time, not scaled from the last value.</summary>
+    private void ApplyMinimumSize()
+    {
+        MinimumSize = new Size(SmallestSize.Width * DeviceDpi / 96, SmallestSize.Height * DeviceDpi / 96);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        ApplyMinimumSize();
+
+        if (WindowPlacement.Load() is not { } saved)
+            return;
+
+        // The place is used only if enough of the window would be on a screen that is still there.
+        Rectangle bounds = saved.Bounds;
+        bool onScreen = Screen.AllScreens.Any(screen =>
+        {
+            Rectangle seen = Rectangle.Intersect(screen.WorkingArea, bounds);
+            return seen.Width >= 100 && seen.Height >= 50;
+        });
+        if (onScreen)
+            Location = bounds.Location;
+
+        // Moving to a screen with another scale changes the DPI, so the sizes are set after the move.
+        ApplyMinimumSize();
+        Size = new Size(Math.Max(bounds.Width, MinimumSize.Width), Math.Max(bounds.Height, MinimumSize.Height));
+        if (saved.Maximized)
+            WindowState = FormWindowState.Maximized;
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
@@ -317,6 +381,7 @@ internal sealed class MainForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
+        ApplyMinimumSize();
 
         // Text sizes are set per character in the editors, so they are applied again for the new DPI.
         foreach (DocPage page in Pages)
@@ -361,6 +426,10 @@ internal sealed class MainForm : Form
     {
         // Stops an update check or download that is still running.
         _closed.Cancel();
+
+        // A maximized or minimized window is remembered with the bounds it goes back to.
+        Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        new WindowPlacement(bounds, WindowState == FormWindowState.Maximized).Save();
         base.OnFormClosed(e);
     }
 
@@ -500,7 +569,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|JSON (*.json)|*.json;*.jsonc|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
         };
         using (new SlashFixer())
         {
@@ -1014,7 +1083,7 @@ internal sealed class MainForm : Form
 
         if (!page.HasPreview)
         {
-            _messageLabel.Text = "미리 보기는 .md, XML 파일에서만 사용할 수 있습니다.";
+            _messageLabel.Text = "미리 보기는 .md, XML, JSON 파일에서만 사용할 수 있습니다.";
             return;
         }
 
@@ -1043,24 +1112,87 @@ internal sealed class MainForm : Form
 
         PlacePreviewButton();
 
+        // After the text is rendered, the preview is scrolled to where the editor is.
+        _syncedLine = double.NaN;
+        _scrollTimer.Enabled = show;
+
         if (show)
-            _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath), page.IsXmlFile);
+            _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath),
+                page.IsXmlFile ? PreviewKind.Xml : page.IsJsonFile ? PreviewKind.Json : PreviewKind.Markdown);
+    }
+
+    /// <summary>Scrolls the preview along when the editor has been scrolled.</summary>
+    private void SyncPreviewScroll()
+    {
+        if (Current is not { PreviewOn: true, HasPreview: true } page)
+            return;
+
+        double line = page.Editor.TopLine;
+        if (!double.IsNaN(_syncedLine) && Math.Abs(line - _syncedLine) < 0.01)
+            return;
+
+        if (_preview.ScrollToLine(line, page.Editor.TextLineCount))
+            _syncedLine = line;
     }
 
     /// <summary>Shows the preview button at the right end of the tab strip, if the current file has a preview.</summary>
     private void PlacePreviewButton()
     {
         DocPage? page = Current;
-        bool has = page is { HasPreview: true };
-        _previewButton.Visible = has;
-        if (!has)
+        bool preview = page is { HasPreview: true };
+        bool format = page is { HasFormat: true };
+        _previewButton.Visible = preview;
+        _formatButton.Visible = format;
+        if (preview)
+            _previewButton.Text = page!.PreviewOn ? "preview 닫기" : "preview";
+
+        // From the right end: the preview button, and left of it the format button.
+        int right = _split.Panel1.ClientSize.Width;
+        foreach (Button button in new[] { _previewButton, _formatButton })
+        {
+            if (!button.Visible)
+                continue;
+            Size size = TextRenderer.MeasureText(button.Text, button.Font);
+            int width = size.Width + 16 * DeviceDpi / 96;
+            int height = _tabs.TabCount > 0 ? _tabs.GetTabRect(0).Bottom : size.Height;
+            button.Bounds = new Rectangle(right - width, 0, width, height);
+            right -= width;
+        }
+    }
+
+    /// <summary>Lays the XML or JSON text of the current tab out again, as one change that can be undone.</summary>
+    private void FormatText()
+    {
+        if (Current is not { HasFormat: true } page)
             return;
 
-        _previewButton.Text = page!.PreviewOn ? "preview 닫기" : "preview";
-        Size size = TextRenderer.MeasureText(_previewButton.Text, _previewButton.Font);
-        int width = size.Width + 16 * DeviceDpi / 96;
-        int height = _tabs.TabCount > 0 ? _tabs.GetTabRect(0).Bottom : size.Height;
-        _previewButton.Bounds = new Rectangle(_split.Panel1.ClientSize.Width - width, 0, width, height);
+        EditorBox editor = page.Editor;
+        string text = editor.Text;
+        string formatted;
+        try
+        {
+            formatted = page.IsXmlFile ? TextFormatter.FormatXml(text) : TextFormatter.FormatJson(text);
+        }
+        catch (Exception ex) when (ex is System.Xml.XmlException or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            _messageLabel.Text = $"형식에 맞지 않아 포맷할 수 없습니다: {ex.Message}";
+            editor.Focus();
+            return;
+        }
+
+        if (formatted == text)
+        {
+            _messageLabel.Text = "이미 포맷된 상태입니다.";
+        }
+        else
+        {
+            editor.SelectAll();
+            editor.SelectedText = formatted;
+            editor.Select(0, 0);
+            editor.ScrollToCaret();
+            _messageLabel.Text = "포맷했습니다.";
+        }
+        editor.Focus();
     }
 
     /// <summary>Shows the menu above the line break label, with the kind of line break the document does not use.</summary>

@@ -3,12 +3,22 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Markdig;
+using Markdig.Renderers.Html;
+using Markdig.Syntax;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 namespace uNote;
 
-/// <summary>Shows Markdown rendered as HTML.</summary>
+/// <summary>What kind of text a preview is made from.</summary>
+internal enum PreviewKind
+{
+    Markdown,
+    Xml,
+    Json,
+}
+
+/// <summary>Shows Markdown rendered as HTML, and XML and JSON as an indented outline.</summary>
 [DesignerCategory("Code")]
 internal sealed class PreviewPanel : Panel
 {
@@ -50,8 +60,8 @@ internal sealed class PreviewPanel : Panel
     /// object, and goes back to the top when it changes.
     /// </summary>
     /// <param name="folder">Folder that relative links in the Markdown refer to.</param>
-    /// <param name="xml">The text is XML, shown as an indented outline of its tags, and not Markdown.</param>
-    public async Task ShowAsync(object document, string markdown, string? folder, bool xml = false)
+    /// <param name="kind">What the text is. XML and JSON are shown as an indented outline.</param>
+    public async Task ShowAsync(object document, string markdown, string? folder, PreviewKind kind = PreviewKind.Markdown)
     {
         int request = ++_request;
         _ready ??= InitializeAsync();
@@ -73,11 +83,42 @@ internal sealed class PreviewPanel : Panel
 
         var payload = new
         {
-            html = xml ? XmlOutline.ToHtml(markdown) : Markdown.ToHtml(markdown, Pipeline),
+            html = kind switch
+            {
+                PreviewKind.Xml => XmlOutline.ToHtml(markdown),
+                PreviewKind.Json => JsonOutline.ToHtml(markdown),
+                _ => RenderMarkdown(markdown),
+            },
             reset = !ReferenceEquals(document, _shownDocument),
         };
         _shownDocument = document;
         core.PostWebMessageAsJson(JsonSerializer.Serialize(payload));
+    }
+
+    /// <summary>
+    /// Renders Markdown with the source line of each block (counted from 0) in a data-line attribute,
+    /// which is what the preview is scrolled along with the editor by.
+    /// </summary>
+    private static string RenderMarkdown(string markdown)
+    {
+        MarkdownDocument document = Markdown.Parse(markdown, Pipeline);
+        foreach (Block block in document.Descendants<Block>())
+            block.GetAttributes().AddPropertyIfNotExist("data-line", block.Line.ToString());
+        return document.ToHtml(Pipeline);
+    }
+
+    /// <summary>The user scrolled the preview: the text line now at its top edge, as <see cref="EditorBox.TopLine"/> counts.</summary>
+    public event Action<double>? LineScrolled;
+
+    /// <summary>Scrolls the preview to where the text line is shown.</summary>
+    /// <param name="lineCount">Number of lines of the text.</param>
+    /// <returns>False if nothing is shown yet, so there was nothing to scroll.</returns>
+    public bool ScrollToLine(double line, int lineCount)
+    {
+        if (_ready is not { IsCompletedSuccessfully: true, Result: true } || _shownDocument is null || IsDisposed)
+            return false;
+        _web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { scroll = line, lines = lineCount }));
+        return true;
     }
 
     private async Task<bool> InitializeAsync()
@@ -107,6 +148,21 @@ internal sealed class PreviewPanel : Panel
             {
                 e.Cancel = true;
                 OpenExternal(e.Uri);
+            };
+            core.WebMessageReceived += (_, e) =>
+            {
+                try
+                {
+                    using JsonDocument message = JsonDocument.Parse(e.WebMessageAsJson);
+                    if (message.RootElement.ValueKind == JsonValueKind.Object &&
+                        message.RootElement.TryGetProperty("line", out JsonElement line) &&
+                        line.ValueKind == JsonValueKind.Number)
+                        LineScrolled?.Invoke(line.GetDouble());
+                }
+                catch (JsonException)
+                {
+                    // Not a message of the preview page.
+                }
             };
             core.NewWindowRequested += (_, e) =>
             {
@@ -195,6 +251,11 @@ internal sealed class PreviewPanel : Panel
               .x-d { color: #6639ba; white-space: pre; }
               .x-c { color: #8c959f; white-space: pre; }
               .x-i { color: #8250df; }
+              .j-k { color: #0550ae; font-weight: 600; }
+              .j-s { color: #0a3069; }
+              .j-n { color: #953800; }
+              .j-b { color: #cf222e; }
+              .j-c { color: #8c959f; }
               .x-err { margin: 0 0 12px; padding: 8px 12px; color: #82071e; background: #ffebe9;
                        border: 1px solid #ff8182; border-radius: 6px; }
             </style>
@@ -203,7 +264,50 @@ internal sealed class PreviewPanel : Panel
             <article id="content"></article>
             <script nonce="{{nonce}}">
               const content = document.getElementById('content');
+              // Scrolling with the editor: the elements that carry the text line they come from are the
+              // fixed points, and positions between them are interpolated.
+              let lineCount = 1;
+              let quietUntil = 0;
+              let pending = false;
+              function anchors() {
+                const list = [{ line: 0, top: 0 }];
+                for (const element of content.querySelectorAll('[data-line]')) {
+                  const line = Number(element.dataset.line);
+                  const top = element.getBoundingClientRect().top + window.scrollY;
+                  const last = list[list.length - 1];
+                  if (line > last.line && top > last.top) list.push({ line, top });
+                }
+                const last = list[list.length - 1];
+                const height = document.documentElement.scrollHeight;
+                if (lineCount > last.line && height > last.top) list.push({ line: lineCount, top: height });
+                return list;
+              }
+              function convert(value, from, to) {
+                const list = anchors();
+                let i = 0;
+                while (i + 2 < list.length && list[i + 1][from] <= value) i++;
+                if (list.length < 2) return 0;
+                const a = list[i], b = list[i + 1];
+                const part = Math.min(1, Math.max(0, (value - a[from]) / (b[from] - a[from])));
+                return a[to] + part * (b[to] - a[to]);
+              }
+              window.addEventListener('scroll', () => {
+                if (pending || performance.now() < quietUntil) return;
+                pending = true;
+                requestAnimationFrame(() => {
+                  pending = false;
+                  if (performance.now() < quietUntil) return;
+                  window.chrome.webview.postMessage({ line: convert(window.scrollY, 'top', 'line') });
+                });
+              });
               window.chrome.webview.addEventListener('message', e => {
+                if (e.data.lines) lineCount = e.data.lines;
+                // Scrolling done here is not reported back as if the user had scrolled.
+                quietUntil = performance.now() + 250;
+                if (e.data.scroll !== undefined) {
+                  window.scrollTo(window.scrollX, convert(e.data.scroll, 'line', 'top'));
+                  return;
+                }
                 content.innerHTML = e.data.html;
                 if (e.data.reset) window.scrollTo(0, 0);
               });

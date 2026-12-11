@@ -107,6 +107,77 @@ internal sealed class EditorBox : RichTextBox
         }
     }
 
+    private int[]? _lineStarts;
+    private int _lineStartsVersion = -1;
+
+    /// <summary>The character index each line of the text starts at. A line here ends at a line break, however it is wrapped.</summary>
+    private int[] LineStarts()
+    {
+        if (_lineStarts is null || _lineStartsVersion != TextVersion)
+        {
+            string text = Text;
+            var starts = new List<int> { 0 };
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] == '\n')
+                    starts.Add(i + 1);
+            }
+            _lineStarts = starts.ToArray();
+            _lineStartsVersion = TextVersion;
+        }
+        return _lineStarts;
+    }
+
+    /// <summary>Number of lines of the text, not counting wrapping.</summary>
+    public int TextLineCount => LineStarts().Length;
+
+    /// <summary>Top and bottom of a line in client pixels.</summary>
+    private (int Top, int Bottom) LineSpan(int[] starts, int line)
+    {
+        int top = GetPositionFromCharIndex(starts[line]).Y;
+        int bottom = line + 1 < starts.Length ? GetPositionFromCharIndex(starts[line + 1]).Y : top + Font.Height;
+        return (top, Math.Max(bottom, top + 1));
+    }
+
+    /// <summary>
+    /// The line at the top edge of the view, counted from 0, with the part of it that is scrolled out as the
+    /// fraction: 12.5 means half of line 12 is above the edge.
+    /// </summary>
+    public double TopLine
+    {
+        get
+        {
+            if (!IsHandleCreated)
+                return 0;
+
+            int[] starts = LineStarts();
+            int line = Array.BinarySearch(starts, GetCharIndexFromPosition(new Point(1, 1)));
+            if (line < 0)
+                line = ~line - 1;
+            line = Math.Clamp(line, 0, starts.Length - 1);
+
+            (int top, int bottom) = LineSpan(starts, line);
+            return line + Math.Clamp((double)-top / (bottom - top), 0, 1);
+        }
+    }
+
+    /// <summary>Scrolls so that the line, given as by <see cref="TopLine"/>, is at the top edge of the view.</summary>
+    public void ScrollToLine(double line)
+    {
+        if (!IsHandleCreated)
+            return;
+
+        int[] starts = LineStarts();
+        int index = Math.Clamp((int)line, 0, starts.Length - 1);
+        (int top, int bottom) = LineSpan(starts, index);
+        int delta = (int)Math.Round(top + Math.Clamp(line - index, 0, 1) * (bottom - top));
+
+        Point scroll = default;
+        SendMessage(Handle, EM_GETSCROLLPOS, 0, ref scroll);
+        scroll.Y = Math.Max(0, scroll.Y + delta);
+        SendMessage(Handle, EM_SETSCROLLPOS, 0, ref scroll);
+    }
+
     public void SetWordWrap(bool wrap)
     {
         if (WordWrap == wrap)
