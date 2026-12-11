@@ -141,7 +141,10 @@ internal sealed class MainForm : Form
     /// <summary>The program name with its version, as shown in the title bar.</summary>
     private static readonly string AppTitle = $"{AppName} {AboutForm.Version}";
 
+    /// <summary>Command line argument of a window that is to start empty, without the last session.</summary>
+    private const string NewWindowArgument = "--new";
     private readonly string[] _startupFiles;
+    private readonly bool _restoreSession;
     private readonly ClosableTabControl _tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
     private readonly MenuStrip _menu = new();
     private readonly StatusStrip _status = new();
@@ -175,7 +178,9 @@ internal sealed class MainForm : Form
 
     public MainForm(string[] startupFiles)
     {
-        _startupFiles = startupFiles;
+        // A window opened with "새 창" starts empty; one started without files shows the last session again.
+        _startupFiles = startupFiles.Where(argument => argument != NewWindowArgument).ToArray();
+        _restoreSession = startupFiles.Length == 0;
 
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -401,11 +406,62 @@ internal sealed class MainForm : Form
     {
         base.OnShown(e);
 
+        Session? session = Session.Load();
+        if (session is not null && session.WordWrap != _wordWrap)
+            ToggleWordWrap();
+        if (_restoreSession && session is not null)
+            RestoreSession(session);
+
         foreach (string path in _startupFiles)
             OpenFile(path);
         if (_tabs.TabCount == 0)
             NewTab();
         UpdateUi();
+    }
+
+    /// <summary>Opens the files of the last session that still exist, each shown the way it was.</summary>
+    private void RestoreSession(Session session)
+    {
+        TabPage? selected = null;
+        for (int i = 0; i < session.Files.Count; i++)
+        {
+            SessionFile file = session.Files[i];
+            // A file that is gone is left out without a message.
+            if (!File.Exists(file.Path) || OpenFile(file.Path, file.HexDump, remember: false) is not { } tab)
+                continue;
+
+            if (tab is DocPage page)
+            {
+                if (file.Markdown && page.IsMarkdownFile)
+                    page.Editor.MarkdownMode = true;
+                if (file.PreviewOn && page.HasPreview)
+                    (page.PreviewOn, page.PreviewOnly) = (true, file.PreviewOnly);
+            }
+            if (i == session.Selected)
+                selected = tab;
+        }
+        if (selected is not null)
+            _tabs.SelectedTab = selected;
+    }
+
+    /// <summary>Keeps the files of the tabs, and how each is shown, for the next start.</summary>
+    private void SaveSession()
+    {
+        var files = new List<SessionFile>();
+        int selected = -1;
+        foreach (TabPage tab in _tabs.TabPages)
+        {
+            if (PathOf(tab) is not { } path)
+                continue;
+
+            if (tab == _tabs.SelectedTab)
+                selected = files.Count;
+            DocPage? page = tab as DocPage;
+            bool previewOn = page is { PreviewOn: true, HasPreview: true };
+            files.Add(new SessionFile(path, tab is HexPage { ByRequest: true }, page?.Editor.MarkdownMode == true,
+                previewOn, previewOn && page!.PreviewOnly));
+        }
+        new Session(files, selected, _wordWrap).Save();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -460,6 +516,7 @@ internal sealed class MainForm : Form
         // A maximized or minimized window is remembered with the bounds it goes back to.
         Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         new WindowPlacement(bounds, WindowState == FormWindowState.Maximized).Save();
+        SaveSession();
         base.OnFormClosed(e);
     }
 
@@ -679,7 +736,7 @@ internal sealed class MainForm : Form
             if (Environment.ProcessPath is not { } program)
                 throw new IOException("실행 파일의 경로를 알 수 없습니다.");
             using var process = System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(program) { UseShellExecute = false });
+                new System.Diagnostics.ProcessStartInfo(program) { UseShellExecute = false, ArgumentList = { NewWindowArgument } });
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
         {
@@ -722,7 +779,11 @@ internal sealed class MainForm : Form
         recent.Enabled = paths.Count > 0;
     }
 
-    private void OpenFile(string path)
+    /// <summary>
+    /// Opens the file in a tab and selects it; a file that is open already is only selected.
+    /// Returns the tab, or null if the file could not be opened.
+    /// </summary>
+    private TabPage? OpenFile(string path, bool hexDump = false, bool remember = true)
     {
         TabPage tab;
         try
@@ -732,17 +793,19 @@ internal sealed class MainForm : Form
             if (FindTab(path) is { } open)
             {
                 _tabs.SelectedTab = open;
-                RecentFiles.Add(path);
-                return;
+                if (remember)
+                    RecentFiles.Add(path);
+                return open;
             }
 
-            tab = CreateTab(path, hexDump: false);
-            RecentFiles.Add(path);
+            tab = CreateTab(path, hexDump);
+            if (remember)
+                RecentFiles.Add(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             ShowError($"파일을 열 수 없습니다.\n\n{path}\n\n{ex.Message}");
-            return;
+            return null;
         }
 
         // The file takes the place of the current tab when that is an untitled tab with nothing in it.
@@ -760,6 +823,7 @@ internal sealed class MainForm : Form
             _tabs.SelectedTab = tab;
         }
         UpdateUi();
+        return tab;
     }
 
     /// <summary>
