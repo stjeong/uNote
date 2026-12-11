@@ -415,8 +415,24 @@ internal sealed class MainForm : Form
         if (_restoreSession && session is not null)
             RestoreSession(session);
 
+        // A file named on the command line is shown the way the last session showed it, if it was open then.
+        // That is also how the tabs come back after an update, which starts the program with its files.
         foreach (string path in _startupFiles)
-            OpenFile(path);
+        {
+            if (OpenFile(path) is { } tab && !_restoreSession && session is not null && PathOf(tab) is { } opened &&
+                session.Files.FirstOrDefault(file => string.Equals(file.Path, opened, StringComparison.OrdinalIgnoreCase)) is { } saved)
+            {
+                if (saved.HexDump && tab is DocPage)
+                {
+                    _tabs.SelectedTab = tab;
+                    ToggleHexDump();
+                }
+                else
+                {
+                    ApplyView(tab, saved);
+                }
+            }
+        }
         if (_tabs.TabCount == 0)
             NewTab();
         UpdateUi();
@@ -433,18 +449,24 @@ internal sealed class MainForm : Form
             if (!File.Exists(file.Path) || OpenFile(file.Path, file.HexDump, remember: false) is not { } tab)
                 continue;
 
-            if (tab is DocPage page)
-            {
-                if (file.Markdown && page.IsMarkdownFile)
-                    page.Editor.MarkdownMode = true;
-                if (file.PreviewOn && page.HasPreview)
-                    (page.PreviewOn, page.PreviewOnly) = (true, file.PreviewOnly);
-            }
+            ApplyView(tab, file);
             if (i == session.Selected)
                 selected = tab;
         }
         if (selected is not null)
             _tabs.SelectedTab = selected;
+    }
+
+    /// <summary>Shows the tab's text the way the session had it: Markdown formatting and the preview.</summary>
+    private static void ApplyView(TabPage tab, SessionFile file)
+    {
+        if (tab is not DocPage page)
+            return;
+
+        if (file.Markdown && page.IsMarkdownFile)
+            page.Editor.MarkdownMode = true;
+        if (file.PreviewOn && page.HasPreview)
+            (page.PreviewOn, page.PreviewOnly) = (true, file.PreviewOnly);
     }
 
     /// <summary>Keeps the files of the tabs, and how each is shown, for the next start.</summary>
@@ -1259,6 +1281,8 @@ internal sealed class MainForm : Form
             }
 
             Updater.ApplyZip(file, AppContext.BaseDirectory);
+            // Saved before the new program starts, which reads from it how each file was shown.
+            SaveSession();
             Updater.Restart(AppContext.BaseDirectory, openFiles);
             _closingForUpdate = true;
             Close();
