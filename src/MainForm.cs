@@ -111,11 +111,20 @@ internal sealed class DocPage : TabPage
         }
     }
 
+    public bool IsHtmlFile
+    {
+        get
+        {
+            string extension = Path.GetExtension(FilePath ?? "").ToLowerInvariant();
+            return extension is ".html" or ".htm";
+        }
+    }
+
     /// <summary>Whether the text can be laid out again by the format button.</summary>
     public bool HasFormat => IsXmlFile || IsJsonFile;
 
     /// <summary>Whether the file has a preview (Ctrl+Shift+P).</summary>
-    public bool HasPreview => IsMarkdownFile || IsXmlFile || IsJsonFile;
+    public bool HasPreview => IsMarkdownFile || IsXmlFile || IsJsonFile || IsHtmlFile;
 
     public void UpdateTitle()
     {
@@ -684,7 +693,7 @@ internal sealed class MainForm : Form
         {
             Title = "열기",
             Multiselect = true,
-            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|JSON (*.json)|*.json;*.jsonc|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
+            Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|JSON (*.json)|*.json;*.jsonc|HTML (*.html)|*.html;*.htm|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
         };
         using (new SlashFixer())
         {
@@ -1239,7 +1248,7 @@ internal sealed class MainForm : Form
 
         if (!page.HasPreview)
         {
-            _messageLabel.Text = "미리 보기는 .md, XML, JSON 파일에서만 사용할 수 있습니다.";
+            _messageLabel.Text = "미리 보기는 .md, XML, JSON, HTML 파일에서만 사용할 수 있습니다.";
             return;
         }
 
@@ -1298,7 +1307,8 @@ internal sealed class MainForm : Form
 
         if (show)
             _ = _preview.ShowAsync(page!, page!.Editor.Text, Path.GetDirectoryName(page.FilePath),
-                page.IsXmlFile ? PreviewKind.Xml : page.IsJsonFile ? PreviewKind.Json : PreviewKind.Markdown);
+                page.IsXmlFile ? PreviewKind.Xml : page.IsJsonFile ? PreviewKind.Json
+                : page.IsHtmlFile ? PreviewKind.Html : PreviewKind.Markdown);
     }
 
     /// <summary>Scrolls the preview along when the editor has been scrolled.</summary>

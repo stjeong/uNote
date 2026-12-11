@@ -16,6 +16,7 @@ internal enum PreviewKind
     Markdown,
     Xml,
     Json,
+    Html,
 }
 
 /// <summary>Shows Markdown rendered as HTML, and XML and JSON as an indented outline.</summary>
@@ -110,8 +111,11 @@ internal sealed class PreviewPanel : Panel
             {
                 PreviewKind.Xml => XmlOutline.ToHtml(markdown),
                 PreviewKind.Json => JsonOutline.ToHtml(markdown),
+                PreviewKind.Html => markdown,
                 _ => RenderMarkdown(markdown),
             },
+            // An HTML file is a page of its own: it is shown in a frame, apart from the styles of the preview.
+            page = kind == PreviewKind.Html,
             reset = !ReferenceEquals(document, _shownDocument),
         };
         _shownDocument = document;
@@ -236,12 +240,14 @@ internal sealed class PreviewPanel : Panel
             <head>
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy"
-                  content="default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; script-src 'nonce-{{nonce}}'">
+                  content="default-src 'none'; img-src https: http: data:; media-src https: http: data:; font-src https: http: data:; style-src 'unsafe-inline' https: http:; script-src 'nonce-{{nonce}}'">
             <base href="https://{{DocumentHost}}/">
             <style>
               body { margin: 0; padding: 16px 24px 48px; background: #fff; color: #1f2328;
                      font-family: "Segoe UI", "Malgun Gothic", sans-serif; font-size: 15px; line-height: 1.6;
                      overflow-wrap: break-word; }
+              body.page { padding: 0; }
+              #frame { display: block; width: 100%; border: 0; }
               h1, h2, h3, h4, h5, h6 { margin: 1.4em 0 0.6em; line-height: 1.25; font-weight: 600; }
               h1 { font-size: 2em; padding-bottom: 0.3em; border-bottom: 1px solid #d8dee4; }
               h2 { font-size: 1.5em; padding-bottom: 0.3em; border-bottom: 1px solid #d8dee4; }
@@ -331,9 +337,60 @@ internal sealed class PreviewPanel : Panel
                   window.scrollTo(window.scrollX, convert(e.data.scroll, 'line', 'top'));
                   return;
                 }
-                content.innerHTML = e.data.html;
+                document.body.classList.toggle('page', !!e.data.page);
+                if (e.data.page) {
+                  showPage(e.data.html);
+                } else {
+                  frame = null;
+                  content.innerHTML = e.data.html;
+                }
                 if (e.data.reset) window.scrollTo(0, 0);
               });
+              // An HTML file is shown in a frame as tall as its content, so that it is this page that
+              // scrolls. Its scripts do not run: the frame is sandboxed, and so is this page's policy.
+              let frame = null;
+              function fitFrame() {
+                if (!frame || !frame.contentDocument || !frame.contentDocument.documentElement) return;
+                quietUntil = performance.now() + 250;
+                const root = frame.contentDocument.documentElement;
+                const height = Math.max(root.scrollHeight, frame.contentDocument.body ? frame.contentDocument.body.scrollHeight : 0);
+                frame.style.height = Math.max(height, window.innerHeight) + 'px';
+              }
+              function showPage(html) {
+                if (!frame) {
+                  content.innerHTML = '';
+                  frame = document.createElement('iframe');
+                  frame.id = 'frame';
+                  frame.setAttribute('sandbox', 'allow-same-origin');
+                  // As tall as its content, so it needs no scroll bar of its own next to the page's.
+                  frame.setAttribute('scrolling', 'no');
+                  frame.style.height = window.innerHeight + 'px';
+                  frame.addEventListener('load', () => {
+                    const inner = frame.contentDocument;
+                    if (!inner) return;
+                    // Measured from a low frame, so that a page shorter than before can shrink.
+                    frame.style.height = '0px';
+                    fitFrame();
+                    new ResizeObserver(fitFrame).observe(inner.documentElement);
+                    inner.addEventListener('click', e => {
+                      const link = e.target.closest && e.target.closest('a[href]');
+                      if (!link) return;
+                      e.preventDefault();
+                      const href = link.getAttribute('href');
+                      if (href.startsWith('#')) {
+                        const target = inner.getElementById(decodeURIComponent(href.slice(1)));
+                        if (target) window.scrollTo(window.scrollX, frame.offsetTop + target.getBoundingClientRect().top);
+                      } else {
+                        // Refused by the program, which opens web links in the default browser.
+                        window.location.href = link.href;
+                      }
+                    });
+                  });
+                  content.appendChild(frame);
+                }
+                frame.srcdoc = html;
+              }
+              window.addEventListener('resize', fitFrame);
               // Links to a heading scroll inside the preview instead of navigating.
               document.addEventListener('click', e => {
                 const link = e.target.closest('a');
