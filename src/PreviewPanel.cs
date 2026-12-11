@@ -38,13 +38,30 @@ internal sealed class PreviewPanel : Panel
     private string? _mappedFolder;
 
     /// <summary>
-    /// A key was pressed with Ctrl or Alt while the preview had the focus. Returns true if it is a shortcut
-    /// of the program, which the preview then leaves alone.
+    /// A key was pressed with Ctrl or Alt while the preview had the focus, or F or Esc on their own.
+    /// Returns true if it is a shortcut of the program, which the preview then leaves alone.
     /// </summary>
     public event Func<Keys, bool>? ShortcutPressed;
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
+
+    /// <summary>
+    /// Makes everything in the preview larger (1) or smaller (-1) by a step, or sets the normal size (0).
+    /// </summary>
+    public void Zoom(int direction)
+    {
+        if (_web.CoreWebView2 is null)
+            return;
+
+        double factor = direction == 0 ? 1 : _web.ZoomFactor * (direction > 0 ? ZoomStep : 1 / ZoomStep);
+        // Steps that end close to the normal size land on it exactly.
+        if (Math.Abs(factor - 1) < 0.02)
+            factor = 1;
+        _web.ZoomFactor = Math.Clamp(factor, 0.3, 5);
+    }
+
+    private const double ZoomStep = 1.1;
 
     /// <summary>Gives the keyboard focus to the preview.</summary>
     public void FocusView()
@@ -181,10 +198,19 @@ internal sealed class PreviewPanel : Panel
                 try
                 {
                     using JsonDocument message = JsonDocument.Parse(e.WebMessageAsJson);
-                    if (message.RootElement.ValueKind == JsonValueKind.Object &&
-                        message.RootElement.TryGetProperty("line", out JsonElement line) &&
+                    if (message.RootElement.ValueKind != JsonValueKind.Object)
+                        return;
+                    if (message.RootElement.TryGetProperty("line", out JsonElement line) &&
                         line.ValueKind == JsonValueKind.Number)
                         LineScrolled?.Invoke(line.GetDouble());
+                    // Keys without Ctrl or Alt are not reported by the control: the page sends the ones in use.
+                    else if (message.RootElement.TryGetProperty("key", out JsonElement key) &&
+                             key.ValueKind == JsonValueKind.String)
+                    {
+                        Keys pressed = key.GetString() switch { "f" => Keys.F, "escape" => Keys.Escape, _ => Keys.None };
+                        if (pressed != Keys.None)
+                            ShortcutPressed?.Invoke(pressed);
+                    }
                 }
                 catch (JsonException)
                 {
@@ -320,6 +346,18 @@ internal sealed class PreviewPanel : Panel
                 const part = Math.min(1, Math.max(0, (value - a[from]) / (b[from] - a[from])));
                 return a[to] + part * (b[to] - a[to]);
               }
+              // F and Esc are keys of the program (full screen). By the key's place, so that it also works
+              // while the keyboard is set to Korean.
+              function watchKeys(doc) {
+                doc.addEventListener('keydown', e => {
+                  if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+                  const t = e.target;
+                  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+                  if (e.code === 'KeyF') window.chrome.webview.postMessage({ key: 'f' });
+                  else if (e.code === 'Escape') window.chrome.webview.postMessage({ key: 'escape' });
+                });
+              }
+              watchKeys(document);
               window.addEventListener('scroll', () => {
                 if (pending || performance.now() < quietUntil) return;
                 pending = true;
@@ -372,6 +410,7 @@ internal sealed class PreviewPanel : Panel
                     frame.style.height = '0px';
                     fitFrame();
                     new ResizeObserver(fitFrame).observe(inner.documentElement);
+                    watchKeys(inner);
                     inner.addEventListener('click', e => {
                       const link = e.target.closest && e.target.closest('a[href]');
                       if (!link) return;

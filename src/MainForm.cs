@@ -166,6 +166,9 @@ internal sealed class MainForm : Form
     private double _syncedLine = double.NaN;
     private readonly Button _formatButton = new() { Text = "format", Visible = false, TabStop = false, FlatStyle = FlatStyle.System };
     private bool _splitPlaced;
+    private bool _fullScreen;
+    private FormWindowState _stateBefore;
+    private Rectangle _boundsBefore;
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
     private ToolStripMenuItem _wordWrapItem = null!;
@@ -514,8 +517,10 @@ internal sealed class MainForm : Form
         _closed.Cancel();
 
         // A maximized or minimized window is remembered with the bounds it goes back to.
-        Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        new WindowPlacement(bounds, WindowState == FormWindowState.Maximized).Save();
+        // A full screen window is remembered as it was before.
+        Rectangle bounds = _fullScreen ? _boundsBefore : WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        bool maximized = (_fullScreen ? _stateBefore : WindowState) == FormWindowState.Maximized;
+        new WindowPlacement(bounds, maximized).Save();
         SaveSession();
         base.OnFormClosed(e);
     }
@@ -536,6 +541,13 @@ internal sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        // Keys of a preview that stands alone, pressed while the focus is not inside it. With the editor
+        // in view these keys belong to the editor.
+        if (Current is { PreviewOnly: true } && IsPreviewKey(keyData))
+        {
+            RunPreviewKey(keyData);
+            return true;
+        }
         // Ctrl+Page Down and Ctrl+Page Up go to the next and the previous tab, as Ctrl+Tab and Ctrl+Shift+Tab do.
         if (keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab)
             or (Keys.Control | Keys.PageDown) or (Keys.Control | Keys.PageUp))
@@ -1276,6 +1288,11 @@ internal sealed class MainForm : Form
     /// </summary>
     private bool RunShortcut(Keys keys)
     {
+        if (IsPreviewKey(keys))
+        {
+            BeginInvoke(() => RunPreviewKey(keys));
+            return true;
+        }
         if (keys is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.F4)
             or (Keys.Control | Keys.PageDown) or (Keys.Control | Keys.PageUp))
         {
@@ -1307,6 +1324,86 @@ internal sealed class MainForm : Form
                 command.PerformClick();
         });
         return true;
+    }
+
+    /// <summary>
+    /// Whether the keys are for the preview as it is shown now: Ctrl with + or - or 0 for its size, and,
+    /// while the preview stands alone, F for the full screen and Esc to leave it.
+    /// </summary>
+    private bool IsPreviewKey(Keys keys)
+    {
+        if (Current is not { PreviewOn: true, HasPreview: true } page)
+            return false;
+
+        return keys switch
+        {
+            Keys.Control | Keys.Oemplus or Keys.Control | Keys.Shift | Keys.Oemplus or Keys.Control | Keys.Add => true,
+            Keys.Control | Keys.OemMinus or Keys.Control | Keys.Subtract => true,
+            Keys.Control | Keys.D0 or Keys.Control | Keys.NumPad0 => true,
+            Keys.F => page.PreviewOnly,
+            Keys.Escape => _fullScreen,
+            _ => false,
+        };
+    }
+
+    private void RunPreviewKey(Keys keys)
+    {
+        if (!IsPreviewKey(keys))
+            return;
+
+        switch (keys)
+        {
+            case Keys.F:
+                SetFullScreen(!_fullScreen);
+                SyncPreview();
+                BeginInvoke(_preview.FocusView);
+                break;
+            case Keys.Escape:
+                SetFullScreen(false);
+                SyncPreview();
+                BeginInvoke(_preview.FocusView);
+                break;
+            case Keys.Control | Keys.OemMinus or Keys.Control | Keys.Subtract:
+                _preview.Zoom(-1);
+                break;
+            case Keys.Control | Keys.D0 or Keys.Control | Keys.NumPad0:
+                _preview.Zoom(0);
+                break;
+            default:
+                _preview.Zoom(1);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Full screen: the window loses its frame and covers its screen, and only the preview is shown in it
+    /// (<see cref="SyncPreview"/> moves the preview). Leaving puts the window back as it was.
+    /// </summary>
+    private void SetFullScreen(bool on)
+    {
+        if (_fullScreen == on)
+            return;
+
+        _fullScreen = on;
+        if (on)
+        {
+            _stateBefore = WindowState;
+            _boundsBefore = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            Rectangle screen = Screen.FromControl(this).Bounds;
+
+            _menu.Visible = _status.Visible = _split.Visible = false;
+            // A maximized window without a frame would leave the taskbar free: it is sized by hand instead.
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = screen;
+        }
+        else
+        {
+            FormBorderStyle = FormBorderStyle.Sizable;
+            Bounds = _boundsBefore;
+            WindowState = _stateBefore;
+            _menu.Visible = _status.Visible = _split.Visible = true;
+        }
     }
 
     /// <summary>Goes to the next of: editor only, editor and preview side by side, preview only.</summary>
@@ -1345,8 +1442,13 @@ internal sealed class MainForm : Form
         bool only = show && page!.PreviewOnly;
         _previewItem.Checked = show;
 
-        // Preview only: the panel is put into the tab, over the editor. Otherwise it is in the right half.
-        Control home = only ? page! : _split.Panel2;
+        // The full screen is for a preview that stands alone: it ends with that.
+        if (!only)
+            SetFullScreen(false);
+
+        // Preview only: the panel is put into the tab, over the editor, or into the window itself while that
+        // is the full screen. Otherwise it is in the right half.
+        Control home = only ? (_fullScreen ? this : page!) : _split.Panel2;
         if (_preview.Parent != home)
         {
             if (_preview.Parent is DocPage lender)
