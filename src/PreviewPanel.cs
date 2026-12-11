@@ -42,6 +42,9 @@ internal sealed class PreviewPanel : Panel
     /// </summary>
     public event Func<Keys, bool>? ShortcutPressed;
 
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
     /// <summary>Gives the keyboard focus to the preview.</summary>
     public void FocusView()
     {
@@ -55,7 +58,20 @@ internal sealed class PreviewPanel : Panel
         // those pressed with Ctrl or Alt through KeyDown.
         _web.KeyDown += (_, e) =>
         {
-            if (ShortcutPressed?.Invoke(e.KeyData) == true)
+            Keys key = e.KeyCode;
+            if (key is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin)
+                return;
+
+            // The key was typed into the browser's process, so the modifiers this thread knows of may lag
+            // behind: the keys as they are held right now are added.
+            Keys modifiers = e.Modifiers;
+            if (GetAsyncKeyState((int)Keys.ControlKey) < 0)
+                modifiers |= Keys.Control;
+            if (GetAsyncKeyState((int)Keys.ShiftKey) < 0)
+                modifiers |= Keys.Shift;
+            if (GetAsyncKeyState((int)Keys.Menu) < 0)
+                modifiers |= Keys.Alt;
+            if (ShortcutPressed?.Invoke(key | modifiers) == true)
                 e.Handled = true;
         };
         Controls.Add(_web);

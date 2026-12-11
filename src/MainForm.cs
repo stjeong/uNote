@@ -193,6 +193,10 @@ internal sealed class MainForm : Form
         _newLineLabel.MouseEnter += (_, _) => _status.Cursor = Cursors.Hand;
         _newLineLabel.MouseLeave += (_, _) => _status.Cursor = Cursors.Default;
 
+        // "열기" lists the files next to the tab's file that have the same extension.
+        var siblings = new ToolStripMenuItem("열기(&O)");
+        _tabMenu.Items.Add(siblings);
+        _tabMenu.Opening += (_, _) => FillSiblings(siblings);
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabs.SelectedIndexChanged += (_, _) =>
         {
@@ -492,6 +496,96 @@ internal sealed class MainForm : Form
         }
 
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>Most files listed under "열기" of the tab menu.</summary>
+    private const int MaxSiblings = 100;
+
+    private static string? PathOf(TabPage? tab) => tab switch
+    {
+        DocPage page => page.FilePath,
+        HexPage hex => hex.FilePath,
+        PdfPage pdf => pdf.FilePath,
+        SqlitePage sqlite => sqlite.FilePath,
+        PfxPage pfx => pfx.FilePath,
+        _ => null,
+    };
+
+    /// <summary>Lists the files in the folder of the current tab's file that have its extension.</summary>
+    private void FillSiblings(ToolStripMenuItem menu)
+    {
+        while (menu.DropDownItems.Count > 0)
+            menu.DropDownItems[0].Dispose();
+
+        TabPage? tab = _tabs.SelectedTab;
+        var names = new List<string>();
+        string? folder = null;
+        if (PathOf(tab) is { } current && Path.GetDirectoryName(current) is { Length: > 0 } directory)
+        {
+            folder = directory;
+            string extension = Path.GetExtension(current);
+            try
+            {
+                // Compared here, because the pattern "*.txt" of Windows also finds ".txt2" and the like.
+                names.AddRange(Directory.EnumerateFiles(directory)
+                    .Select(file => Path.GetFileName(file))
+                    .Where(name => Path.GetExtension(name).Equals(extension, StringComparison.OrdinalIgnoreCase)));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The folder is gone or may not be read: nothing to list.
+            }
+            names.Sort(StringComparer.CurrentCultureIgnoreCase);
+
+            string currentName = Path.GetFileName(current);
+            foreach (string name in names.Take(MaxSiblings))
+            {
+                string path = Path.Combine(directory, name);
+                var item = new ToolStripMenuItem(name.Replace("&", "&&"), null, (_, _) => OpenInTab(tab!, path))
+                {
+                    // The file of the tab itself is shown, marked.
+                    Checked = name.Equals(currentName, StringComparison.OrdinalIgnoreCase),
+                };
+                item.Enabled = !item.Checked;
+                menu.DropDownItems.Add(item);
+            }
+            if (names.Count > MaxSiblings)
+                menu.DropDownItems.Add(new ToolStripMenuItem($"(외 {names.Count - MaxSiblings:N0}개)") { Enabled = false });
+        }
+        menu.Enabled = folder is not null && menu.DropDownItems.Count > 0;
+    }
+
+    /// <summary>Opens the file in place of the tab: the tab is replaced, at the same position.</summary>
+    private void OpenInTab(TabPage tab, string path)
+    {
+        if (tab.IsDisposed || !_tabs.TabPages.Contains(tab))
+            return;
+
+        if (FindTab(path, except: tab) is { } open)
+        {
+            _tabs.SelectedTab = open;
+            return;
+        }
+        if (tab is DocPage document && !ConfirmSave(document))
+            return;
+
+        TabPage replacement;
+        try
+        {
+            replacement = CreateTab(path, hexDump: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            ShowError($"파일을 열 수 없습니다.\n\n{path}\n\n{ex.Message}");
+            return;
+        }
+        RecentFiles.Add(path);
+
+        _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(tab), replacement);
+        _tabs.SelectedTab = replacement;
+        _tabs.TabPages.Remove(tab);
+        tab.Dispose();
+        UpdateUi();
     }
 
     private void OnTabsMouseUp(object? sender, MouseEventArgs e)
