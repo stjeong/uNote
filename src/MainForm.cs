@@ -20,6 +20,9 @@ internal sealed class DocPage : TabPage
     /// <summary>Whether the preview panel is shown while this tab is selected.</summary>
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool PreviewOn { get; set; }
+    /// <summary>With <see cref="PreviewOn"/>: the preview takes the place of the editor, instead of standing next to it.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool PreviewOnly { get; set; }
 
     /// <summary>Write time and size of the file when it was last read or written here. Null if there is no file.</summary>
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -68,6 +71,17 @@ internal sealed class DocPage : TabPage
     {
         base.OnDpiChangedAfterParent(e);
         PerformLayout();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            // The preview panel is the window's, only lent to the tab while it is shown in place of the editor.
+            foreach (PreviewPanel preview in Controls.OfType<PreviewPanel>().ToList())
+                Controls.Remove(preview);
+        }
+        base.Dispose(disposing);
     }
 
     public bool IsMarkdownFile
@@ -185,6 +199,7 @@ internal sealed class MainForm : Form
             UpdateUi();
             Control? content = _tabs.SelectedTab switch
             {
+                DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => null,
                 DocPage page => page.Editor,
                 HexPage hex => hex.View,
                 PdfPage pdf => pdf.Viewer,
@@ -194,6 +209,8 @@ internal sealed class MainForm : Form
             };
             if (content is not null)
                 BeginInvoke(() => content.Focus());
+            else if (_tabs.SelectedTab is DocPage)
+                BeginInvoke(_preview.FocusView);
         };
         _tabs.MouseUp += OnTabsMouseUp;
         _tabs.CloseRequested += page => CloseTab(page);
@@ -213,8 +230,8 @@ internal sealed class MainForm : Form
         _formatButton.FontChanged += (_, _) => PlacePreviewButton();
         _split.Panel1.Resize += (_, _) => PlacePreviewButton();
         DpiChanged += (_, _) => BeginInvoke(PlacePreviewButton);
-        // Ctrl+Shift+P pressed while the preview has the focus does not reach the menu.
-        _preview.ToggleRequested += () => BeginInvoke(TogglePreview);
+        // Keys pressed while the preview has the focus do not reach the form: its shortcuts are run from here.
+        _preview.ShortcutPressed += RunShortcut;
         _previewTimer.Tick += (_, _) => SyncPreview();
         _scrollTimer.Tick += (_, _) => SyncPreviewScroll();
         _preview.LineScrolled += line =>
@@ -979,6 +996,8 @@ internal sealed class MainForm : Form
     /// <summary>What the find window searches in the current tab: an editor, a hex dump, or nothing.</summary>
     private object? FindTarget() => _tabs.SelectedTab switch
     {
+        // Not while the preview stands in place of the editor: what is found would not be seen.
+        DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => null,
         DocPage page => page.Editor,
         HexPage hex => hex,
         _ => null,
@@ -1076,6 +1095,45 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// Runs the menu command or tab shortcut that the keys stand for, a moment later (the caller is in the
+    /// middle of handling the key). Returns false if the keys are not a shortcut of the program.
+    /// </summary>
+    private bool RunShortcut(Keys keys)
+    {
+        if (keys is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.F4))
+        {
+            BeginInvoke(() =>
+            {
+                var message = new Message();
+                ProcessCmdKey(ref message, keys);
+            });
+            return true;
+        }
+
+        ToolStripMenuItem? Find(ToolStripItemCollection items)
+        {
+            foreach (ToolStripMenuItem item in items.OfType<ToolStripMenuItem>())
+            {
+                if (item.ShortcutKeys == keys)
+                    return item;
+                if (Find(item.DropDownItems) is { } inner)
+                    return inner;
+            }
+            return null;
+        }
+
+        if (keys == Keys.None || Find(_menu.Items) is not { } command)
+            return false;
+        BeginInvoke(() =>
+        {
+            if (command.Enabled)
+                command.PerformClick();
+        });
+        return true;
+    }
+
+    /// <summary>Goes to the next of: editor only, editor and preview side by side, preview only.</summary>
     private void TogglePreview()
     {
         if (Current is not { } page)
@@ -1087,9 +1145,18 @@ internal sealed class MainForm : Form
             return;
         }
 
-        page.PreviewOn = !page.PreviewOn;
+        if (!page.PreviewOn)
+            (page.PreviewOn, page.PreviewOnly) = (true, false);
+        else if (!page.PreviewOnly)
+            page.PreviewOnly = true;
+        else
+            (page.PreviewOn, page.PreviewOnly) = (false, false);
+
         UpdateUi();
-        page.Editor.Focus();
+        if (page is { PreviewOn: true, PreviewOnly: true })
+            _preview.FocusView();
+        else
+            page.Editor.Focus();
     }
 
     /// <summary>Shows or hides the preview panel for the current tab and renders its text.</summary>
@@ -1099,11 +1166,26 @@ internal sealed class MainForm : Form
 
         DocPage? page = Current;
         bool show = page is { PreviewOn: true, HasPreview: true };
+        bool only = show && page!.PreviewOnly;
         _previewItem.Checked = show;
-        if (_split.Panel2Collapsed == show)
+
+        // Preview only: the panel is put into the tab, over the editor. Otherwise it is in the right half.
+        Control home = only ? page! : _split.Panel2;
+        if (_preview.Parent != home)
         {
-            _split.Panel2Collapsed = !show;
-            if (show && !_splitPlaced)
+            if (_preview.Parent is DocPage lender)
+                lender.Editor.Visible = true;
+            home.Controls.Add(_preview);
+            _preview.BringToFront();
+        }
+        if (page is not null)
+            page.Editor.Visible = !only;
+
+        bool side = show && !only;
+        if (_split.Panel2Collapsed == side)
+        {
+            _split.Panel2Collapsed = !side;
+            if (side && !_splitPlaced)
             {
                 _splitPlaced = true;
                 _split.SplitterDistance = _split.Width / 2;
@@ -1140,11 +1222,12 @@ internal sealed class MainForm : Form
     {
         DocPage? page = Current;
         bool preview = page is { HasPreview: true };
-        bool format = page is { HasFormat: true };
+        // Not while the preview stands in place of the editor: the text it would change is not in view.
+        bool format = page is { HasFormat: true } and not { PreviewOn: true, PreviewOnly: true, HasPreview: true };
         _previewButton.Visible = preview;
         _formatButton.Visible = format;
         if (preview)
-            _previewButton.Text = page!.PreviewOn ? "preview 닫기" : "preview";
+            _previewButton.Text = !page!.PreviewOn ? "preview" : page.PreviewOnly ? "preview 닫기" : "preview만 보기";
 
         // From the right end: the preview button, and left of it the format button.
         int right = _split.Panel1.ClientSize.Width;

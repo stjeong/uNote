@@ -36,8 +36,18 @@ internal sealed class PreviewPanel : Panel
     private object? _shownDocument;
     private string? _mappedFolder;
 
-    /// <summary>Ctrl+Shift+P was pressed while the preview had the focus.</summary>
-    public event Action? ToggleRequested;
+    /// <summary>
+    /// A key was pressed with Ctrl or Alt while the preview had the focus. Returns true if it is a shortcut
+    /// of the program, which the preview then leaves alone.
+    /// </summary>
+    public event Func<Keys, bool>? ShortcutPressed;
+
+    /// <summary>Gives the keyboard focus to the preview.</summary>
+    public void FocusView()
+    {
+        if (_web.Visible)
+            _web.Focus();
+    }
 
     public PreviewPanel()
     {
@@ -45,11 +55,8 @@ internal sealed class PreviewPanel : Panel
         // those pressed with Ctrl or Alt through KeyDown.
         _web.KeyDown += (_, e) =>
         {
-            if (e.KeyData == (Keys.Control | Keys.Shift | Keys.P))
-            {
+            if (ShortcutPressed?.Invoke(e.KeyData) == true)
                 e.Handled = true;
-                ToggleRequested?.Invoke();
-            }
         };
         Controls.Add(_web);
         Controls.Add(_message);
