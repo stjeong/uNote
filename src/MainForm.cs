@@ -536,12 +536,14 @@ internal sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab))
+        // Ctrl+Page Down and Ctrl+Page Up go to the next and the previous tab, as Ctrl+Tab and Ctrl+Shift+Tab do.
+        if (keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab)
+            or (Keys.Control | Keys.PageDown) or (Keys.Control | Keys.PageUp))
         {
             int count = _tabs.TabCount;
             if (count > 1)
             {
-                int step = keyData.HasFlag(Keys.Shift) ? count - 1 : 1;
+                int step = keyData.HasFlag(Keys.Shift) || keyData == (Keys.Control | Keys.PageUp) ? count - 1 : 1;
                 _tabs.SelectedIndex = (_tabs.SelectedIndex + step) % count;
             }
             return true;
@@ -1274,7 +1276,8 @@ internal sealed class MainForm : Form
     /// </summary>
     private bool RunShortcut(Keys keys)
     {
-        if (keys is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.F4))
+        if (keys is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.F4)
+            or (Keys.Control | Keys.PageDown) or (Keys.Control | Keys.PageUp))
         {
             BeginInvoke(() =>
             {
