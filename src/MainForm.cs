@@ -213,7 +213,13 @@ internal sealed class MainForm : Form
         // "열기" lists the files next to the tab's file that have the same extension.
         var siblings = new ToolStripMenuItem("열기(&O)");
         _tabMenu.Items.Add(siblings);
-        _tabMenu.Opening += (_, _) => FillSiblings(siblings);
+        var openFolder = new ToolStripMenuItem("Open containing folder", null, (_, _) => OpenContainingFolder(_tabs.SelectedTab));
+        _tabMenu.Items.Add(openFolder);
+        _tabMenu.Opening += (_, _) =>
+        {
+            FillSiblings(siblings);
+            openFolder.Enabled = PathOf(_tabs.SelectedTab) is not null;
+        };
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabs.SelectedIndexChanged += (_, _) =>
         {
@@ -612,6 +618,84 @@ internal sealed class MainForm : Form
         PfxPage pfx => pfx.FilePath,
         _ => null,
     };
+
+    /// <summary>
+    /// Shows the folder of the tab's file: in TinyExplorer ("texp" with the folder) if the Start menu has it,
+    /// otherwise in Windows Explorer with the file selected.
+    /// </summary>
+    private void OpenContainingFolder(TabPage? tab)
+    {
+        if (PathOf(tab) is not { } path || Path.GetDirectoryName(path) is not { } folder)
+            return;
+
+        if (!HasTinyExplorer())
+        {
+            OpenInExplorer(path);
+            return;
+        }
+
+        try
+        {
+            // texp may be a batch file, so it is run by the command processor, without a console window.
+            var process = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c texp \"{folder}\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = folder,
+                },
+                EnableRaisingEvents = true,
+            };
+            process.Exited += (_, _) =>
+            {
+                // 9009: the command processor did not find texp.
+                bool missing = process.ExitCode == 9009;
+                process.Dispose();
+                if (missing && !IsDisposed)
+                    BeginInvoke(() => OpenInExplorer(path));
+            };
+            process.Start();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            OpenInExplorer(path);
+        }
+    }
+
+    /// <summary>Whether a Start menu folder, of the user or of all users, has a TinyExplorer shortcut.</summary>
+    private static bool HasTinyExplorer()
+    {
+        foreach (Environment.SpecialFolder programs in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms })
+        {
+            try
+            {
+                string folder = Environment.GetFolderPath(programs);
+                if (folder.Length > 0 && Directory.Exists(folder) &&
+                    Directory.EnumerateFiles(folder, "TinyExplorer*.lnk", SearchOption.AllDirectories).Any())
+                    return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A folder that cannot be read counts as not having it.
+            }
+        }
+        return false;
+    }
+
+    private void OpenInExplorer(string path)
+    {
+        try
+        {
+            // A file that is gone cannot be selected: its folder is opened then.
+            string arguments = File.Exists(path) ? $"/select,\"{path}\"" : $"\"{Path.GetDirectoryName(path)}\"";
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", arguments) { UseShellExecute = false })?.Dispose();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
+        {
+            ShowError($"폴더를 열 수 없습니다.\n\n{ex.Message}");
+        }
+    }
 
     /// <summary>Lists the files in the folder of the current tab's file that have its extension.</summary>
     private void FillSiblings(ToolStripMenuItem menu)
