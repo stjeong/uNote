@@ -92,7 +92,10 @@ internal static class TextFile
         }
 
         byte[] preamble = encoding.GetPreamble();
-        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        // Not FileMode.Create: replacing a file that has the hidden or system attribute that way is refused
+        // with "access denied". The file is opened as it is and emptied instead, which keeps its attributes.
+        using var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+        stream.SetLength(0);
         stream.Write(preamble);
         stream.Write(body);
         return encoding;
