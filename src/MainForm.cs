@@ -215,12 +215,14 @@ internal sealed class MainForm : Form
         _tabMenu.Items.Add(siblings);
         var openFolder = new ToolStripMenuItem("Open containing folder", null, (_, _) => OpenContainingFolder(_tabs.SelectedTab));
         _tabMenu.Items.Add(openFolder);
+        var deleteFile = new ToolStripMenuItem("파일 삭제(&D)", null, (_, _) => DeleteFileOf(_tabs.SelectedTab));
         _tabMenu.Opening += (_, _) =>
         {
             FillSiblings(siblings);
-            openFolder.Enabled = PathOf(_tabs.SelectedTab) is not null;
+            openFolder.Enabled = deleteFile.Enabled = PathOf(_tabs.SelectedTab) is not null;
         };
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
+        _tabMenu.Items.Add(deleteFile);
         _tabs.SelectedIndexChanged += (_, _) =>
         {
             UpdateUi();
@@ -1232,6 +1234,51 @@ internal sealed class MainForm : Form
             DialogResult.No => true,
             _ => false,
         };
+    }
+
+    /// <summary>
+    /// Closes the tab and moves its file to the recycle bin, after asking. Unsaved changes are not asked
+    /// about: they would go into the file that is being deleted.
+    /// </summary>
+    private void DeleteFileOf(TabPage? page)
+    {
+        if (page is null || PathOf(page) is not { } path)
+            return;
+
+        _tabs.SelectedTab = page;
+        DialogResult answer = MessageBox.Show(this,
+            $"탭을 닫고 파일을 휴지통으로 보내시겠습니까?\n\n{path}", AppName,
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        // The tab goes first: a viewer may keep the file open, which would stop the delete.
+        int index = _tabs.TabPages.IndexOf(page);
+        _tabs.TabPages.Remove(page);
+        page.Dispose();
+        if (_tabs.TabCount > 0)
+        {
+            _tabs.SelectedIndex = Math.Min(index, _tabs.TabCount - 1);
+            UpdateUi();
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(path,
+                    Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                    Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            ShowError($"파일을 삭제할 수 없습니다.\n\n{path}\n\n{ex.Message}");
+        }
+
+        // As when the last tab is closed: the window closes with it.
+        if (_tabs.TabCount == 0)
+            Close();
     }
 
     private void CloseTab(TabPage? page)
