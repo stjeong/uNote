@@ -32,7 +32,8 @@ internal sealed class FindForm : Form
     private CancellationTokenSource? _search;
 
     /// <param name="target">
-    /// Gives what the current tab can search: an <see cref="EditorBox"/>, a <see cref="HexPage"/>, or null.
+    /// Gives what the current tab can search: an <see cref="EditorBox"/>, a <see cref="HexPage"/>,
+    /// the <see cref="PreviewPanel"/>, or null.
     /// </param>
     public FindForm(Func<object?> target)
     {
@@ -231,11 +232,12 @@ internal sealed class FindForm : Form
     public bool HasText => (HexSource ? _hexBox : _findBox).TextLength > 0;
 
     /// <summary>Shows what applies to the kind of tab: replacing for text, the encoding for a hex dump.</summary>
-    private void SetMode(bool hex)
+    private void SetMode(bool hex, bool preview = false)
     {
-        Text = hex ? "찾기" : "찾기 및 바꾸기";
-        _replaceLabel.Visible = _replaceBox.Visible = _replace.Visible = _replaceAll.Visible = !hex;
-        _wholeWord.Visible = !hex;
+        // A preview is only searched: its text is not what is edited, and it has no search by whole words.
+        Text = hex || preview ? "찾기" : "찾기 및 바꾸기";
+        _replaceLabel.Visible = _replaceBox.Visible = _replace.Visible = _replaceAll.Visible = !hex && !preview;
+        _wholeWord.Visible = !hex && !preview;
         _encodingLabel.Visible = _encodings.Visible = _bytes.Visible = hex;
         _textSource.Visible = _hexSource.Visible = _hexBox.Visible = hex;
         _findLabel.Visible = !hex;
@@ -248,7 +250,7 @@ internal sealed class FindForm : Form
     public void Open(Form owner)
     {
         object? target = _target();
-        SetMode(target is HexPage);
+        SetMode(target is HexPage, target is PreviewPanel);
 
         if (target is EditorBox editor)
         {
@@ -294,6 +296,17 @@ internal sealed class FindForm : Form
         {
             FindBytes(page, backward);
         }
+        else if (target is PreviewPanel preview)
+        {
+            FindInPreview(preview, backward);
+        }
+    }
+
+    private async void FindInPreview(PreviewPanel preview, bool backward)
+    {
+        bool found = await preview.FindAsync(_findBox.Text, _matchCase.Checked, backward);
+        if (!IsDisposed)
+            _status.Text = found ? "" : "찾는 내용이 없습니다.";
     }
 
     private readonly FindProgress _progress = new();
@@ -480,7 +493,7 @@ internal sealed class FindForm : Form
         if (target is null)
             _status.Text = "이 탭에서는 사용할 수 없습니다.";
         else
-            SetMode(target is HexPage);
+            SetMode(target is HexPage, target is PreviewPanel);
         return target;
     }
 

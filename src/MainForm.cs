@@ -213,6 +213,12 @@ internal sealed class MainForm : Form
         // "열기" lists the files next to the tab's file that have the same extension.
         var siblings = new ToolStripMenuItem("열기(&O)");
         _tabMenu.Items.Add(siblings);
+        // With nothing to list (a tab without a file, a folder that cannot be read) it asks for the file.
+        siblings.Click += (_, _) =>
+        {
+            if (siblings.DropDownItems.Count == 0 && _tabs.SelectedTab is { } tab)
+                BeginInvoke(() => OpenInTabWithDialog(tab));
+        };
         var openFolder = new ToolStripMenuItem("Open containing folder", null, (_, _) => OpenContainingFolder(_tabs.SelectedTab));
         _tabMenu.Items.Add(openFolder);
         var deleteFile = new ToolStripMenuItem("파일 삭제(&D)", null, (_, _) => DeleteFileOf(_tabs.SelectedTab));
@@ -740,7 +746,17 @@ internal sealed class MainForm : Form
             if (names.Count > MaxSiblings)
                 menu.DropDownItems.Add(new ToolStripMenuItem($"(외 {names.Count - MaxSiblings:N0}개)") { Enabled = false });
         }
-        menu.Enabled = folder is not null && menu.DropDownItems.Count > 0;
+    }
+
+    /// <summary>Asks for a file and opens it in place of the tab.</summary>
+    private void OpenInTabWithDialog(TabPage tab)
+    {
+        if (tab.IsDisposed || !_tabs.TabPages.Contains(tab))
+            return;
+
+        string? folder = PathOf(tab) is { } current ? Path.GetDirectoryName(current) : null;
+        if (PickFiles(multiselect: false, Directory.Exists(folder) ? folder : null) is [string path, ..])
+            OpenInTab(tab, Path.GetFullPath(path));
     }
 
     /// <summary>Opens the file in place of the tab: the tab is replaced, at the same position.</summary>
@@ -868,20 +884,26 @@ internal sealed class MainForm : Form
 
     private void OpenWithDialog()
     {
+        foreach (string path in PickFiles(multiselect: true, folder: null) ?? [])
+            OpenFile(path);
+    }
+
+    /// <summary>Shows the dialog for opening files. Returns the files chosen, or null if it was cancelled.</summary>
+    private string[]? PickFiles(bool multiselect, string? folder)
+    {
         using var dialog = new OpenFileDialog
         {
             Title = "열기",
-            Multiselect = true,
+            Multiselect = multiselect,
+            InitialDirectory = folder ?? "",
             Filter = "모든 파일 (*.*)|*.*|텍스트 문서 (*.txt)|*.txt|Markdown (*.md)|*.md;*.markdown|XML (*.xml)|*.xml;*.xsd;*.xsl;*.xslt;*.xaml;*.config|JSON (*.json)|*.json;*.jsonc|HTML (*.html)|*.html;*.htm|PDF (*.pdf)|*.pdf|SQLite (*.sqlite)|*.sqlite;*.sqlite3;*.db;*.db3|PFX (*.pfx)|*.pfx;*.p12",
         };
         using (new SlashFixer())
         {
             if (dialog.ShowDialog(this) != DialogResult.OK)
-                return;
+                return null;
         }
-
-        foreach (string path in dialog.FileNames)
-            OpenFile(path);
+        return dialog.FileNames;
     }
 
     /// <summary>Lists the files opened lately that still exist under the menu item.</summary>
@@ -1325,7 +1347,7 @@ internal sealed class MainForm : Form
     {
         if (FindTarget() is null)
         {
-            _messageLabel.Text = "찾기는 텍스트 편집 탭과 HEX 덤프 탭에서만 사용할 수 있습니다.";
+            _messageLabel.Text = "찾기는 텍스트 편집 탭, 미리 보기와 HEX 덤프 탭에서만 사용할 수 있습니다.";
             return;
         }
 
@@ -1333,11 +1355,13 @@ internal sealed class MainForm : Form
         _find.Open(this);
     }
 
-    /// <summary>What the find window searches in the current tab: an editor, a hex dump, or nothing.</summary>
+    /// <summary>
+    /// What the find window searches in the current tab: an editor, a hex dump, the preview, or nothing.
+    /// </summary>
     private object? FindTarget() => _tabs.SelectedTab switch
     {
-        // Not while the preview stands in place of the editor: what is found would not be seen.
-        DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => null,
+        // While the preview stands in place of the editor, it is the preview that is searched.
+        DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => _preview,
         DocPage page => page.Editor,
         HexPage hex => hex,
         _ => null,
@@ -1449,6 +1473,7 @@ internal sealed class MainForm : Form
             return true;
         }
         if (keys is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.F4)
+            or Keys.F3 or (Keys.Shift | Keys.F3)
             or (Keys.Control | Keys.PageDown) or (Keys.Control | Keys.PageUp))
         {
             BeginInvoke(() =>

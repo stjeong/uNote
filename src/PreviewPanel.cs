@@ -63,6 +63,26 @@ internal sealed class PreviewPanel : Panel
 
     private const double ZoomStep = 1.1;
 
+    /// <summary>
+    /// Selects the next or previous place where the text is in what the preview shows, and scrolls to it.
+    /// Returns false if the text is not there, or if nothing is shown yet.
+    /// </summary>
+    public async Task<bool> FindAsync(string text, bool matchCase, bool backward)
+    {
+        if (_web.CoreWebView2 is null || !_web.Visible || text.Length == 0)
+            return false;
+
+        try
+        {
+            string script = $"findText({JsonSerializer.Serialize(text)}, {(matchCase ? "true" : "false")}, {(backward ? "true" : "false")})";
+            return await _web.CoreWebView2.ExecuteScriptAsync(script) == "true";
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Gives the keyboard focus to the preview.</summary>
     public void FocusView()
     {
@@ -358,6 +378,21 @@ internal sealed class PreviewPanel : Panel
                 });
               }
               watchKeys(document);
+              // Selects the next or previous place where the text is, going round at the end, and brings it
+              // into view. An HTML file is searched in its frame, which this page scrolls.
+              function findText(text, matchCase, backward) {
+                const inner = document.body.classList.contains('page') && frame && frame.contentWindow;
+                const target = inner || window;
+                if (!target.find(text, matchCase, backward, true)) return false;
+                const selection = target.getSelection();
+                if (selection && selection.rangeCount > 0) {
+                  const rect = selection.getRangeAt(0).getBoundingClientRect();
+                  const top = rect.top + (inner ? frame.getBoundingClientRect().top : 0);
+                  if (top < 0 || top + rect.height > window.innerHeight)
+                    window.scrollBy(0, top - window.innerHeight / 3);
+                }
+                return true;
+              }
               window.addEventListener('scroll', () => {
                 if (pending || performance.now() < quietUntil) return;
                 pending = true;
