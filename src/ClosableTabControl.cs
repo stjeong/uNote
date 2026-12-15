@@ -5,7 +5,7 @@ namespace uNote;
 
 /// <summary>
 /// A tab control that shows a close button ("x") next to the title of every tab, and lets a tab be
-/// dragged along the strip to another position.
+/// dragged along the strip to another position, or away from the strip to be taken out.
 /// </summary>
 [DesignerCategory("Code")]
 internal sealed class ClosableTabControl : TabControl
@@ -24,6 +24,15 @@ internal sealed class ClosableTabControl : TabControl
     private TabPage? _dragPage;
     private Point _dragStart;
     private bool _dragging;
+
+    // How far from the strip of tabs a dragged tab has to be for it to be taken out, at 100% scale.
+    private const int TearDistance = 40;
+
+    /// <summary>
+    /// A tab was dragged away from the strip, to the point given in screen coordinates. Not raised for
+    /// the only tab. The dragging has ended when this is raised.
+    /// </summary>
+    public event Action<TabPage, Point>? TornOff;
 
     /// <summary>The close button of a tab was clicked.</summary>
     public event Action<TabPage>? CloseRequested;
@@ -134,6 +143,22 @@ internal sealed class ClosableTabControl : TabControl
                     return;
                 _dragging = true;
                 Capture = true;
+            }
+
+            if (TornOff is not null && TabCount > 1 && TabPages.Contains(_dragPage))
+            {
+                var strip = new Rectangle(0, 0, Width, GetTabRect(0).Bottom);
+                strip.Inflate(Scaled(TearDistance), Scaled(TearDistance));
+                if (!strip.Contains(e.Location))
+                {
+                    TabPage page = _dragPage;
+                    _dragPage = null;
+                    _dragging = false;
+                    _pressed = -1;
+                    Capture = false;
+                    TornOff(page, PointToScreen(e.Location));
+                    return;
+                }
             }
             DragTo(e.X);
             return;

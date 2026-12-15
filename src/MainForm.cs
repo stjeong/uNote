@@ -179,11 +179,35 @@ internal sealed class MainForm : Form
     private bool _wordWrap = true;
     private int _untitledCount;
 
-    public MainForm(string[] startupFiles)
+    /// <summary>The main window, if this is a window that a tab was dragged out into. Null in the main window.</summary>
+    private readonly MainForm? _mainWindow;
+    /// <summary>In the main window: the windows that tabs were dragged out into.</summary>
+    private readonly List<MainForm> _floats = [];
+    private const string DockText = "Docking to Main Window";
+    private const int DockCommand = 0x1F10;
+    private const int WM_SYSCOMMAND = 0x0112;
+    private const int WM_NCLBUTTONDOWN = 0x00A1;
+    private const int HTCAPTION = 2;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint GetSystemMenu(nint window, bool revert);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool AppendMenu(nint menu, uint flags, nint id, string? text);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
+
+    /// <param name="dockTo">The main window, for a window that takes a tab dragged out of it.</param>
+    public MainForm(string[] startupFiles, MainForm? dockTo = null)
     {
+        _mainWindow = dockTo;
         // A window opened with "새 창" starts empty; one started without files shows the last session again.
         _startupFiles = startupFiles.Where(argument => argument != NewWindowArgument).ToArray();
-        _restoreSession = startupFiles.Length == 0;
+        _restoreSession = startupFiles.Length == 0 && dockTo is null;
 
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -229,6 +253,14 @@ internal sealed class MainForm : Form
         };
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabMenu.Items.Add(deleteFile);
+        if (dockTo is not null)
+        {
+            _tabMenu.Items.Add(new ToolStripSeparator());
+            _tabMenu.Items.Add(DockText, null, (_, _) => BeginInvoke(DockToMain));
+            // The program is updated from the main window, which knows of every window.
+            _updateItem.Available = false;
+        }
+        _tabs.TornOff += TearOff;
         _tabs.SelectedIndexChanged += (_, _) =>
         {
             UpdateUi();
@@ -394,10 +426,160 @@ internal sealed class MainForm : Form
         MinimumSize = new Size(SmallestSize.Width * DeviceDpi / 96, SmallestSize.Height * DeviceDpi / 96);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+
+        // The menu of the title bar (right click on it) gets the command too.
+        if (_mainWindow is not null && GetSystemMenu(Handle, false) is not 0 and var menu)
+        {
+            AppendMenu(menu, 0x800, 0, null);
+            AppendMenu(menu, 0, DockCommand, DockText);
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_SYSCOMMAND && (int)m.WParam == DockCommand && _mainWindow is not null)
+        {
+            BeginInvoke(DockToMain);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    /// <summary>
+    /// A tab was dragged away from the strip: it goes into a window of its own, which opens under the mouse
+    /// and is moved along with it until the button is let go.
+    /// </summary>
+    private void TearOff(TabPage page, Point screen)
+    {
+        if (_tabs.TabCount < 2 || !_tabs.TabPages.Contains(page))
+            return;
+
+        MainForm main = _mainWindow ?? this;
+        var window = new MainForm([], main);
+        main._floats.Add(window);
+        if (window._wordWrap != _wordWrap)
+            window.ToggleWordWrap();
+
+        Release(page);
+        window.Adopt(page);
+
+        // As large as this window, with its title bar under the mouse.
+        Size size = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
+        window.StartPosition = FormStartPosition.Manual;
+        window.Bounds = new Rectangle(screen.X - 120 * DeviceDpi / 96, screen.Y - 12 * DeviceDpi / 96, size.Width, size.Height);
+        window.Show();
+        window.Activate();
+
+        // With the button still held, Windows is told that the title bar was pressed: the window follows the mouse.
+        if ((MouseButtons & MouseButtons.Left) != 0)
+        {
+            window.BeginInvoke(() =>
+            {
+                ReleaseCapture();
+                SendMessage(window.Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            });
+        }
+    }
+
+    /// <summary>Takes the tab out of this window without closing it.</summary>
+    private void Release(TabPage page)
+    {
+        int index = _tabs.TabPages.IndexOf(page);
+        if (index < 0)
+            return;
+
+        _tabs.TabPages.Remove(page);
+        if (_tabs.TabCount > 0)
+        {
+            _tabs.SelectedIndex = Math.Min(index, _tabs.TabCount - 1);
+            UpdateUi();
+        }
+        else
+        {
+            // Takes the preview back if the tab had it, and ends the full screen.
+            SyncPreview();
+        }
+    }
+
+    /// <summary>Puts a tab that came out of another window into this one, and selects it.</summary>
+    private void Adopt(TabPage page)
+    {
+        if (page is DocPage document)
+            document.Editor.SetWordWrap(_wordWrap);
+        _tabs.TabPages.Add(page);
+        _tabs.SelectedTab = page;
+        // Before the window is shown there is nothing to update yet: that is done when it is shown.
+        if (IsHandleCreated)
+            UpdateUi();
+    }
+
+    /// <summary>Moves the tabs of this window back into the main window, and closes this window.</summary>
+    private void DockToMain()
+    {
+        if (_mainWindow is not { IsDisposed: false } main || IsDisposed)
+            return;
+
+        TabPage? selected = _tabs.SelectedTab;
+        foreach (TabPage page in _tabs.TabPages.Cast<TabPage>().ToList())
+        {
+            Release(page);
+            main.Adopt(page);
+            // Text sizes are set per character in the editors, for the DPI of the window they were in.
+            if (page is DocPage document && main.DeviceDpi != DeviceDpi)
+                document.Editor.Restyle();
+        }
+        if (selected is not null)
+            main._tabs.SelectedTab = selected;
+
+        Close();
+        if (main.WindowState == FormWindowState.Minimized)
+            main.WindowState = FormWindowState.Normal;
+        main.Activate();
+    }
+
+    /// <summary>Brings the tabs of every window that was dragged out back into this, the main window.</summary>
+    private void DockAllFloats()
+    {
+        foreach (MainForm window in _floats.ToList())
+            window.DockToMain();
+    }
+
+    private void PageEdited(DocPage page)
+    {
+        if (page == Current && page.PreviewOn)
+        {
+            // Refresh the preview once typing pauses.
+            _previewTimer.Stop();
+            _previewTimer.Start();
+        }
+    }
+
+    private void PageSelectionChanged(DocPage page)
+    {
+        if (page == Current)
+        {
+            _messageLabel.Text = "";
+            UpdatePosition();
+        }
+    }
+
+    private void HexPageChanged(HexPage hex)
+    {
+        if (_tabs.SelectedTab == hex)
+            UpdateUi();
+    }
+
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
         ApplyMinimumSize();
+
+        // A window that a tab was dragged out into is placed by the window it came from.
+        if (_mainWindow is not null)
+            return;
 
         if (WindowPlacement.Load() is not { } saved)
             return;
@@ -422,6 +604,18 @@ internal sealed class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+
+        // A window that a tab was dragged out into has its tab already, and nothing of the last session.
+        if (_mainWindow is not null)
+        {
+            if (DeviceDpi != _mainWindow.DeviceDpi)
+            {
+                foreach (DocPage page in Pages)
+                    page.Editor.Restyle();
+            }
+            UpdateUi();
+            return;
+        }
 
         Session? session = Session.Load();
         if (session is not null && session.WordWrap != _wordWrap)
@@ -540,6 +734,11 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        // The main window ends the program: the tabs that were dragged out come back first, so that they
+        // are asked about and remembered with the others.
+        if (_mainWindow is null)
+            DockAllFloats();
+
         // Before an update restarts the program, the unsaved changes have already been asked about.
         if (!_closingForUpdate && !ConfirmSaveAll())
             e.Cancel = true;
@@ -551,6 +750,14 @@ internal sealed class MainForm : Form
     {
         // Stops an update check or download that is still running.
         _closed.Cancel();
+
+        // Only the main window is remembered.
+        if (_mainWindow is not null)
+        {
+            _mainWindow._floats.Remove(this);
+            base.OnFormClosed(e);
+            return;
+        }
 
         // A maximized or minimized window is remembered with the bounds it goes back to.
         // A full screen window is remembered as it was before.
@@ -838,21 +1045,10 @@ internal sealed class MainForm : Form
                 page.Dirty = true;
                 page.UpdateTitle();
             }
-            if (page == Current && page.PreviewOn)
-            {
-                // Refresh the preview once typing pauses.
-                _previewTimer.Stop();
-                _previewTimer.Start();
-            }
+            // The tab may have been moved to another window since: the one it is in now is told.
+            (page.FindForm() as MainForm)?.PageEdited(page);
         };
-        page.Editor.SelectionChanged += (_, _) =>
-        {
-            if (page == Current)
-            {
-                _messageLabel.Text = "";
-                UpdatePosition();
-            }
-        };
+        page.Editor.SelectionChanged += (_, _) => (page.FindForm() as MainForm)?.PageSelectionChanged(page);
         return page;
     }
 
@@ -988,11 +1184,7 @@ internal sealed class MainForm : Form
         {
             PeImage? peImage = !hexDump && PeImage.HasPeExtension(path) ? PeImage.Read(path) : null;
             var hex = new HexPage(path, peImage) { ByRequest = hexDump };
-            hex.View.PageChanged += (_, _) =>
-            {
-                if (_tabs.SelectedTab == hex)
-                    UpdateUi();
-            };
+            hex.View.PageChanged += (_, _) => (hex.FindForm() as MainForm)?.HexPageChanged(hex);
             return hex;
         }
 
@@ -1298,9 +1490,15 @@ internal sealed class MainForm : Form
             ShowError($"파일을 삭제할 수 없습니다.\n\n{path}\n\n{ex.Message}");
         }
 
-        // As when the last tab is closed: the window closes with it.
+        // As when the last tab is closed: the window closes with it, unless it is the main window and
+        // tabs dragged out of it are still open.
         if (_tabs.TabCount == 0)
-            Close();
+        {
+            if (_floats.Count > 0)
+                NewTab();
+            else
+                Close();
+        }
     }
 
     private void CloseTab(TabPage? page)
@@ -1317,7 +1515,14 @@ internal sealed class MainForm : Form
 
         if (_tabs.TabCount == 0)
         {
-            // Closing the last tab closes the window. Every window is its own process, so that ends with it.
+            // The main window stays, with an empty tab, while tabs dragged out of it are still open.
+            if (_floats.Count > 0)
+            {
+                NewTab();
+                return;
+            }
+
+            // Closing the last tab closes the window. The main window ends the program with it.
             Close();
             return;
         }
@@ -1412,6 +1617,8 @@ internal sealed class MainForm : Form
                 return;
             }
 
+            // The tabs that were dragged out are asked about and opened again with the others.
+            DockAllFloats();
             if (!ConfirmSaveAll())
             {
                 _messageLabel.Text = "업데이트를 취소했습니다.";
