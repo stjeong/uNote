@@ -7,6 +7,15 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // "/add file": the file goes to a uNote that is already running, if there is one. Otherwise this
+        // process opens it, as if it had been started with the file alone.
+        if (args.Length > 0 && args[0].ToLowerInvariant() is "/add" or "--add")
+        {
+            args = args[1..].Select(ToFullPath).ToArray();
+            if (Remote.TryAdd(args))
+                return;
+        }
+
         // Needed for ANSI code pages such as CP949.
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -15,6 +24,19 @@ internal static class Program
         Theme.Start();
         Updater.RemoveOldFilesLater();
         Application.Run(new MainForm(args));
+    }
+
+    /// <summary>The full path, as seen from the folder this process was started in.</summary>
+    private static string ToFullPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
     }
 
     /// <summary>

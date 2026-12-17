@@ -440,6 +440,7 @@ internal sealed class MainForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        Remote.Mark(Handle, main: _mainWindow is null);
 
         // The menu of the title bar (right click on it) gets the command too.
         if (_mainWindow is not null && GetSystemMenu(Handle, false) is not 0 and var menu)
@@ -449,8 +450,55 @@ internal sealed class MainForm : Form
         }
     }
 
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        Remote.Unmark(Handle);
+        base.OnHandleDestroyed(e);
+    }
+
+    /// <summary>
+    /// Answers "uNote.exe /add file" of another process. A query is for every window of this process:
+    /// the one that has the file open shows it. Otherwise this window opens the file in a new tab.
+    /// </summary>
+    private bool AnswerRemote(int command, string path)
+    {
+        if (command == Remote.Query)
+        {
+            foreach (MainForm window in Application.OpenForms.OfType<MainForm>())
+            {
+                if (window.FindTab(path) is { } tab)
+                {
+                    // After the answer has been given: the other process waits for it.
+                    BeginInvoke(() =>
+                    {
+                        if (!window.IsDisposed && window._tabs.TabPages.Contains(tab))
+                        {
+                            window._tabs.SelectedTab = tab;
+                            Remote.BringToFront(window.Handle);
+                        }
+                    });
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        BeginInvoke(() =>
+        {
+            Remote.BringToFront(Handle);
+            if (path.Length > 0)
+                OpenFile(path);
+        });
+        return true;
+    }
+
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == Remote.WM_COPYDATA && Remote.Read(m.LParam) is var (command, path))
+        {
+            m.Result = AnswerRemote(command, path) ? 1 : 0;
+            return;
+        }
         if (m.Msg == WM_SYSCOMMAND && (int)m.WParam == DockCommand && _mainWindow is not null)
         {
             BeginInvoke(DockToMain);
