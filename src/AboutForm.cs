@@ -5,7 +5,8 @@ namespace uNote;
 [System.ComponentModel.DesignerCategory("Code")]
 internal sealed class AboutForm : Form
 {
-    public AboutForm()
+    /// <param name="openFolder">Shows the folder that the file with the given path is in.</param>
+    public AboutForm(Action<string> openFolder)
     {
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -50,6 +51,33 @@ internal sealed class AboutForm : Form
         layout.Controls.Add(Line($"버전 {Version}"));
         layout.Controls.Add(Line("텍스트 파일과 Markdown 파일을 탭으로 여는 편집기"));
         layout.Controls.Add(Line(RuntimeInformation.FrameworkDescription));
+        if (Environment.ProcessPath is { } program)
+        {
+            // The path of the program, looking like a link: a click shows its folder. A read-only text box,
+            // as wide as the lines above and no wider: a long path is scrolled in it, and can be copied.
+            var path = new TextBox
+            {
+                Text = program,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                TabStop = false,
+                Width = 10,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                Margin = new Padding(3, 0, 0, 4), // in line with the text of the labels
+                Cursor = Cursors.Hand,
+                Font = new Font(Font, FontStyle.Underline),
+                // A read-only box only takes a text color once its background is set too.
+                BackColor = BackColor,
+                ForeColor = Theme.Pick(Color.FromArgb(0, 102, 204), Color.FromArgb(108, 182, 255)),
+            };
+            path.MouseUp += (_, e) =>
+            {
+                // Not after dragging over the text to select it.
+                if (e.Button == MouseButtons.Left && path.SelectionLength == 0)
+                    openFolder(program);
+            };
+            layout.Controls.Add(path);
+        }
         layout.Controls.Add(ok);
         Controls.Add(layout);
 

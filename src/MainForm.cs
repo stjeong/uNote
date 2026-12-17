@@ -851,7 +851,14 @@ internal sealed class MainForm : Form
     /// </summary>
     private void OpenContainingFolder(TabPage? tab)
     {
-        if (PathOf(tab) is not { } path || Path.GetDirectoryName(path) is not { } folder)
+        if (PathOf(tab) is { } path)
+            OpenFolderOf(path);
+    }
+
+    /// <summary>Shows the folder that the file is in, as <see cref="OpenContainingFolder"/> does.</summary>
+    private void OpenFolderOf(string path)
+    {
+        if (Path.GetDirectoryName(path) is not { } folder)
             return;
 
         if (!HasTinyExplorer())
@@ -1585,7 +1592,7 @@ internal sealed class MainForm : Form
 
     private void ShowAbout()
     {
-        using var about = new AboutForm();
+        using var about = new AboutForm(OpenFolderOf);
         about.ShowDialog(this);
     }
 
