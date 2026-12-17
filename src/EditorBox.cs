@@ -322,6 +322,13 @@ internal sealed class EditorBox : RichTextBox
             all.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT |
                          CFM_SIZE | CFM_FACE | CFM_CHARSET | CFM_COLOR | CFM_BACKCOLOR;
             all.dwEffects = CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR;
+            if (Theme.Dark)
+            {
+                // The automatic color is the text color of Windows, which stays dark: the one of the
+                // dark theme is set instead.
+                all.dwEffects = CFE_AUTOBACKCOLOR;
+                all.crTextColor = ColorTranslator.ToWin32(ForeColor);
+            }
             all.yHeight = Twips(basePoints);
             all.szFaceName = _markdownMode ? SystemFonts.MessageBoxFont?.Name ?? monoFace : monoFace;
             all.bCharSet = DEFAULT_CHARSET;

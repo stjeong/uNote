@@ -90,7 +90,48 @@ internal sealed class ClosableTabControl : TabControl
         if (m.Msg == WM_PAINT && IsHandleCreated)
         {
             using Graphics graphics = CreateGraphics();
+            if (Theme.Dark)
+                DrawDarkTabs(graphics);
             DrawButtons(graphics);
+        }
+    }
+
+    /// <summary>
+    /// The tabs have no dark look of their own: in the dark theme the strip and its tabs are painted
+    /// over what the control has drawn.
+    /// </summary>
+    private void DrawDarkTabs(Graphics graphics)
+    {
+        if (TabCount == 0)
+            return;
+
+        using (var strip = new SolidBrush(SystemColors.Control))
+        {
+            graphics.FillRectangle(strip, 0, 0, Width, GetTabRect(0).Bottom + Scaled(1));
+
+            // The light frame around the page.
+            using var frame = new Region(ClientRectangle);
+            frame.Exclude(DisplayRectangle);
+            graphics.FillRegion(strip, frame);
+        }
+
+        using var selected = new SolidBrush(Color.FromArgb(72, 72, 72));
+        using var other = new SolidBrush(Color.FromArgb(45, 45, 45));
+        using var accent = new SolidBrush(Color.FromArgb(96, 165, 250));
+        int buttonSpace = Scaled(ButtonSize) + Scaled(ButtonGap);
+        for (int i = 0; i < TabCount; i++)
+        {
+            Rectangle rect = GetTabRect(i);
+            bool current = i == SelectedIndex;
+            graphics.FillRectangle(current ? selected : other, rect.Left, rect.Top, rect.Width - 1, rect.Height);
+            if (current)
+                graphics.FillRectangle(accent, rect.Left, rect.Top, rect.Width - 1, Scaled(2));
+
+            var text = new Rectangle(rect.Left + Scaled(2), rect.Top, rect.Width - buttonSpace - Scaled(4), rect.Height);
+            TextRenderer.DrawText(graphics, TabPages[i].Text, Font, text,
+                current ? Color.White : Color.FromArgb(200, 200, 200),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
 
@@ -108,7 +149,7 @@ internal sealed class ClosableTabControl : TabControl
             }
 
             int inset = Scaled(4);
-            using var pen = new Pen(hot ? Color.White : Color.FromArgb(110, 110, 110), Math.Max(1f, DeviceDpi / 96f * 1.2f));
+            using var pen = new Pen(hot ? Color.White : Theme.Pick(Color.FromArgb(110, 110, 110), Color.FromArgb(190, 190, 190)), Math.Max(1f, DeviceDpi / 96f * 1.2f));
             graphics.DrawLine(pen, rect.Left + inset, rect.Top + inset, rect.Right - inset, rect.Bottom - inset);
             graphics.DrawLine(pen, rect.Right - inset, rect.Top + inset, rect.Left + inset, rect.Bottom - inset);
         }

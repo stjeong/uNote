@@ -24,21 +24,41 @@ internal readonly record struct StyleSpan(int Start, int Length, TextStyle Style
 /// </summary>
 internal static class MarkdownStyler
 {
-    private static readonly TextStyle Dim = new() { Fore = Color.FromArgb(165, 165, 165) };
     private static readonly TextStyle Bold = new() { Bold = true };
     private static readonly TextStyle Italic = new() { Italic = true };
     private static readonly TextStyle Strike = new() { Strike = true };
-    private static readonly TextStyle Link = new() { Fore = Color.FromArgb(0, 102, 204), Underline = true };
-    private static readonly TextStyle InlineCode = new() { Mono = true, Fore = Color.FromArgb(190, 40, 80), Back = Color.FromArgb(238, 238, 238) };
-    private static readonly TextStyle CodeBlock = new() { Mono = true, Back = Color.FromArgb(243, 243, 243) };
-    private static readonly TextStyle Quote = new() { Fore = Color.FromArgb(100, 110, 120) };
-    private static readonly TextStyle ListMarker = new() { Fore = Color.FromArgb(200, 90, 0), Bold = true };
     private static readonly TextStyle Table = new() { Mono = true };
 
-    private static readonly TextStyle[] Headings =
-        new[] { 2.0f, 1.6f, 1.3f, 1.15f, 1.05f, 1.0f }
-            .Select(scale => new TextStyle { Bold = true, Scale = scale, Fore = Color.FromArgb(25, 70, 130) })
-            .ToArray();
+    /// <summary>The styles that have colors, which differ between the light and the dark theme.</summary>
+    private sealed class Palette(Color dim, Color link, Color code, Color codeBack, Color blockBack, Color quote, Color marker, Color heading)
+    {
+        public readonly TextStyle Dim = new() { Fore = dim };
+        public readonly TextStyle Link = new() { Fore = link, Underline = true };
+        public readonly TextStyle InlineCode = new() { Mono = true, Fore = code, Back = codeBack };
+        public readonly TextStyle CodeBlock = new() { Mono = true, Back = blockBack };
+        public readonly TextStyle Quote = new() { Fore = quote };
+        public readonly TextStyle ListMarker = new() { Fore = marker, Bold = true };
+        public readonly TextStyle[] Headings =
+            new[] { 2.0f, 1.6f, 1.3f, 1.15f, 1.05f, 1.0f }
+                .Select(scale => new TextStyle { Bold = true, Scale = scale, Fore = heading })
+                .ToArray();
+    }
+
+    private static readonly Palette Light = new(
+        Color.FromArgb(165, 165, 165), Color.FromArgb(0, 102, 204), Color.FromArgb(190, 40, 80), Color.FromArgb(238, 238, 238),
+        Color.FromArgb(243, 243, 243), Color.FromArgb(100, 110, 120), Color.FromArgb(200, 90, 0), Color.FromArgb(25, 70, 130));
+    private static readonly Palette Dark = new(
+        Color.FromArgb(120, 120, 120), Color.FromArgb(90, 170, 255), Color.FromArgb(240, 130, 160), Color.FromArgb(70, 70, 70),
+        Color.FromArgb(62, 62, 62), Color.FromArgb(160, 170, 180), Color.FromArgb(240, 150, 70), Color.FromArgb(130, 180, 250));
+
+    private static Palette Colors => Theme.Dark ? Dark : Light;
+    private static TextStyle Dim => Colors.Dim;
+    private static TextStyle Link => Colors.Link;
+    private static TextStyle InlineCode => Colors.InlineCode;
+    private static TextStyle CodeBlock => Colors.CodeBlock;
+    private static TextStyle Quote => Colors.Quote;
+    private static TextStyle ListMarker => Colors.ListMarker;
+    private static TextStyle[] Headings => Colors.Headings;
 
     private const RegexOptions Options = RegexOptions.Compiled | RegexOptions.CultureInvariant;
     private static readonly Regex HrRegex = new(@"^ {0,3}([-*_])(?: *\1){2,} *$", Options);

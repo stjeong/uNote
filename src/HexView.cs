@@ -15,7 +15,7 @@ internal sealed class HexView : Control
     private const TextFormatFlags TextFlags =
         TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
 
-    private static readonly Color OffsetColor = Color.FromArgb(0, 0, 192);
+    private static Color OffsetColor => Theme.Pick(Color.FromArgb(0, 0, 192), Color.FromArgb(110, 160, 255));
     private static readonly char[] DisplayChars = BuildDisplayChars();
 
     private readonly string _path;
@@ -117,7 +117,7 @@ internal sealed class HexView : Control
     // The bytes found last, highlighted in the dump. File offset, or -1 for none.
     private long _markStart = -1;
     private int _markLength;
-    private static readonly Color MarkColor = Color.FromArgb(255, 224, 110);
+    private static Color MarkColor => Theme.Pick(Color.FromArgb(255, 224, 110), Color.FromArgb(120, 95, 0));
     private const int SearchChunk = 1 << 20;
 
     /// <summary>

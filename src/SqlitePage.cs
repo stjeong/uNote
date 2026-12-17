@@ -346,6 +346,6 @@ internal sealed class SqlitePage : TabPage
     {
         // Kept on one line in the bar.
         _status.Text = text.ReplaceLineEndings(" ");
-        _status.ForeColor = error ? Color.Firebrick : SystemColors.ControlText;
+        _status.ForeColor = error ? Theme.Pick(Color.Firebrick, Color.FromArgb(255, 130, 130)) : SystemColors.ControlText;
     }
 }

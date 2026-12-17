@@ -130,6 +130,8 @@ internal sealed class PreviewPanel : Panel
             return;
 
         CoreWebView2 core = _web.CoreWebView2;
+        // What shows before the page has drawn, and around it.
+        _web.DefaultBackgroundColor = Theme.Pick(Color.White, Color.FromArgb(30, 30, 30));
         if (!string.Equals(folder, _mappedFolder, StringComparison.OrdinalIgnoreCase))
         {
             if (_mappedFolder is not null)
@@ -153,6 +155,7 @@ internal sealed class PreviewPanel : Panel
             },
             // An HTML file is a page of its own: it is shown in a frame, apart from the styles of the preview.
             page = kind == PreviewKind.Html,
+            dark = Theme.Dark,
             reset = !ReferenceEquals(document, _shownDocument),
         };
         _shownDocument = document;
@@ -333,6 +336,31 @@ internal sealed class PreviewPanel : Panel
               .j-c { color: #8c959f; }
               .x-err { margin: 0 0 12px; padding: 8px 12px; color: #82071e; background: #ffebe9;
                        border: 1px solid #ff8182; border-radius: 6px; }
+              body.dark { background: #1e1e1e; color: #d6d9dd; color-scheme: dark; }
+              body.dark h1, body.dark h2 { border-bottom-color: #3d444d; }
+              body.dark a { color: #6cb6ff; }
+              body.dark code { background: #343941; }
+              body.dark pre { background: #2a2e34; }
+              body.dark pre code { background: none; }
+              body.dark blockquote { color: #9aa4af; border-left-color: #3d444d; }
+              body.dark th, body.dark td { border-color: #3d444d; }
+              body.dark th { background: #2a2e34; }
+              body.dark hr { background: #3d444d; }
+              body.dark .xml .x-e .x-e, body.dark .xml .x-e .x-c, body.dark .xml .x-e .x-i { border-left-color: #4a525c; }
+              body.dark .x-p { color: #8b949e; }
+              body.dark .x-n { color: #7ee787; }
+              body.dark .x-a { color: #ffa657; }
+              body.dark .x-v { color: #a5d6ff; }
+              body.dark .x-t { color: #d6d9dd; }
+              body.dark .x-d { color: #d2a8ff; }
+              body.dark .x-c { color: #8b949e; }
+              body.dark .x-i { color: #d2a8ff; }
+              body.dark .j-k { color: #79c0ff; }
+              body.dark .j-s { color: #a5d6ff; }
+              body.dark .j-n { color: #ffa657; }
+              body.dark .j-b { color: #ff7b72; }
+              body.dark .j-c { color: #8b949e; }
+              body.dark .x-err { color: #ffb3b3; background: #4a1f1f; border-color: #8a3a3a; }
             </style>
             </head>
             <body>
@@ -411,6 +439,8 @@ internal sealed class PreviewPanel : Panel
                   return;
                 }
                 document.body.classList.toggle('page', !!e.data.page);
+                // An HTML file keeps its own colors: the dark theme is for what the preview styles itself.
+                document.body.classList.toggle('dark', !!e.data.dark && !e.data.page);
                 if (e.data.page) {
                   showPage(e.data.html);
                 } else {

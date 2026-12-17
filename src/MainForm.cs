@@ -172,6 +172,7 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
     private ToolStripMenuItem _wordWrapItem = null!;
+    private ToolStripMenuItem _darkItem = null!;
     private ToolStripMenuItem _hexItem = null!;
     private ToolStripMenuItem _updateItem = null!;
     private readonly CancellationTokenSource _closed = new();
@@ -197,6 +198,11 @@ internal sealed class MainForm : Form
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
+
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
@@ -312,6 +318,8 @@ internal sealed class MainForm : Form
         };
         _watchTimer.Tick += (_, _) => CheckFileChanged();
         _watchTimer.Start();
+        if (Theme.Dark)
+            _status.RenderMode = ToolStripRenderMode.ManagerRenderMode;
         Controls.Add(_split);
         Controls.Add(_status);
         Controls.Add(_menu);
@@ -391,6 +399,9 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(_markdownItem);
         view.DropDownItems.Add(_previewItem);
         view.DropDownItems.Add(_wordWrapItem);
+        _darkItem = Item("다크 테마(&D)", Keys.None, ToggleDark);
+        _darkItem.Checked = Theme.Dark;
+        view.DropDownItems.Add(_darkItem);
         _hexItem = Item("HEX 덤프로 보기(&H)", Keys.None, ToggleHexDump);
         view.DropDownItems.Add(new ToolStripSeparator());
         view.DropDownItems.Add(_hexItem);
@@ -1968,6 +1979,57 @@ internal sealed class MainForm : Form
         page.UpdateTitle();
         if (page == Current)
             UpdateUi();
+    }
+
+    /// <summary>Switches between the light and the dark theme, in every window of this process.</summary>
+    private void ToggleDark()
+    {
+        List<MainForm> windows = Application.OpenForms.OfType<MainForm>().ToList();
+        // Changing the colors of an editor counts as a change of its text: what was unsaved before is noted.
+        var dirty = windows.SelectMany(window => window.Pages).ToDictionary(page => page, page => page.Dirty);
+
+        Theme.Set(!Theme.Dark);
+        foreach (MainForm window in windows)
+            window.ApplyTheme();
+
+        foreach ((DocPage page, bool was) in dirty)
+        {
+            if (page.Dirty != was && !page.IsDisposed)
+            {
+                page.Dirty = was;
+                page.UpdateTitle();
+            }
+        }
+        foreach (MainForm window in windows)
+            window.UpdateUi();
+    }
+
+    /// <summary>Brings what does not follow the system colors by itself in line with the theme.</summary>
+    private void ApplyTheme()
+    {
+        _darkItem.Checked = Theme.Dark;
+        // The title bar, the scroll bars and the looks of the controls are chosen when their windows are
+        // made: they are made again.
+        if (IsHandleCreated)
+        {
+            RecreateHandle();
+            int dark = Theme.Dark ? 1 : 0;
+            DwmSetWindowAttribute(Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        }
+
+        // The find window is made again, in the colors of the theme, the next time it is asked for.
+        _find?.Dispose();
+        _find = null;
+        // The status bar is drawn by the visual style, which has no dark look.
+        _status.RenderMode = Theme.Dark ? ToolStripRenderMode.ManagerRenderMode : ToolStripRenderMode.System;
+        foreach (DocPage page in Pages)
+        {
+            page.BackColor = page.Editor.BackColor;
+            page.Editor.Restyle();
+        }
+        Invalidate(true);
+        if (IsHandleCreated)
+            SyncPreview();
     }
 
     private void ToggleWordWrap()
