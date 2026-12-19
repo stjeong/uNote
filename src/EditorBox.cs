@@ -357,6 +357,173 @@ internal sealed class EditorBox : RichTextBox
         }
     }
 
+    // The other places in the text that read the same as the selection are marked while it lasts.
+    // They are painted over the text, so the text and its formatting are not touched.
+    private readonly System.Windows.Forms.Timer _markTimer = new() { Interval = 200 };
+    private string? _marked;
+    private const int MaxMarkLength = 200;
+    private const int MaxMarkRange = 200_000;
+    private const int MaxMarks = 2000;
+    private const int WM_PAINT = 0x000F;
+    private const int EM_GETTEXTRANGE = 0x044B;
+
+    /// <summary>The selected text if it is something to look for: within one line, and not only blanks.</summary>
+    private string? MarkCandidate()
+    {
+        int length = SelectionLength;
+        if (length < 1 || length > MaxMarkLength)
+            return null;
+
+        string selected = SelectedText;
+        return string.IsNullOrWhiteSpace(selected) || selected.Contains('\n') || selected.Contains('\r') ? null : selected;
+    }
+
+    protected override void OnSelectionChanged(EventArgs e)
+    {
+        base.OnSelectionChanged(e);
+        if (_markTimer.Tag is null)
+        {
+            _markTimer.Tag = this;
+            _markTimer.Tick += (_, _) => UpdateMarks();
+        }
+
+        // Without a selection the marks go at once. A new selection is marked when it has settled,
+        // not at every step of dragging the mouse over the text.
+        _markTimer.Stop();
+        if (SelectionLength == 0)
+            UpdateMarks();
+        else
+            _markTimer.Start();
+    }
+
+    private void UpdateMarks()
+    {
+        _markTimer.Stop();
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        string? candidate = MarkCandidate();
+        if (candidate != _marked)
+        {
+            _marked = candidate;
+            Invalidate();
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_PAINT && _marked is not null && IsHandleCreated)
+        {
+            // What is about to be painted: the marks are drawn only there. Elsewhere they are on the
+            // screen already, and drawing them again would make them darker.
+            Rectangle update = GetUpdateRect(Handle, out RECT rect, false) && rect.Right > rect.Left && rect.Bottom > rect.Top
+                ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)
+                : ClientRectangle;
+            base.WndProc(ref m);
+            DrawMarks(update);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    private void DrawMarks(Rectangle clip)
+    {
+        if (_marked is not { } needle || TextLength == 0)
+            return;
+
+        // Only the text that is in view is searched.
+        int first = GetCharIndexFromPosition(new Point(0, Math.Max(0, clip.Top)));
+        int last = GetCharIndexFromPosition(new Point(Math.Max(0, ClientSize.Width - 1), Math.Min(ClientSize.Height - 1, clip.Bottom)));
+        int from = Math.Max(0, first - needle.Length);
+        int to = Math.Min(TextLength, last + needle.Length + 1);
+        if (to - from < needle.Length || to - from > MaxMarkRange)
+            return;
+
+        string text = GetTextRange(from, to);
+        int selected = SelectionStart;
+        var lineHeights = new Dictionary<int, int>();
+        using Graphics graphics = CreateGraphics();
+        graphics.SetClip(clip);
+        using var brush = new SolidBrush(Theme.Pick(Color.FromArgb(80, 255, 190, 0), Color.FromArgb(90, 255, 215, 90)));
+
+        int count = 0;
+        for (int at = text.IndexOf(needle, StringComparison.Ordinal); at >= 0 && count < MaxMarks;
+             at = text.IndexOf(needle, at + needle.Length, StringComparison.Ordinal))
+        {
+            int index = from + at;
+            // The selection itself shows as selected.
+            if (index == selected)
+                continue;
+
+            count++;
+            Point start = GetPositionFromCharIndex(index);
+            Point end = GetPositionFromCharIndex(index + needle.Length);
+            if (start.Y == end.Y && end.X > start.X)
+            {
+                var mark = new Rectangle(start.X, start.Y, end.X - start.X, LineHeightAt(index, start.Y, lineHeights));
+                if (mark.IntersectsWith(clip))
+                    graphics.FillRectangle(brush, mark);
+                continue;
+            }
+
+            // Wrapped onto the next line: character by character.
+            for (int i = 0; i < needle.Length; i++)
+            {
+                Point left = GetPositionFromCharIndex(index + i);
+                Point right = GetPositionFromCharIndex(index + i + 1);
+                if (left.Y == right.Y && right.X > left.X)
+                    graphics.FillRectangle(brush, left.X, left.Y, right.X - left.X, LineHeightAt(index + i, left.Y, lineHeights));
+            }
+        }
+    }
+
+    /// <summary>From the top of a character down to the next line, which is what a mark covers.</summary>
+    private int LineHeightAt(int index, int top, Dictionary<int, int> known)
+    {
+        int line = GetLineFromCharIndex(index);
+        if (!known.TryGetValue(line, out int bottom))
+        {
+            int next = GetFirstCharIndexFromLine(line + 1);
+            bottom = next >= 0 ? GetPositionFromCharIndex(next).Y : int.MinValue;
+            known[line] = bottom;
+        }
+        return bottom > top ? bottom - top : Font.Height;
+    }
+
+    private string GetTextRange(int from, int to)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal((to - from + 1) * sizeof(char));
+        try
+        {
+            var range = new TEXTRANGE { chrg = new CHARRANGE { cpMin = from, cpMax = to }, lpstrText = buffer };
+            int length = (int)SendMessage(Handle, EM_GETTEXTRANGE, 0, ref range);
+            return length <= 0 ? "" : Marshal.PtrToStringUni(buffer, length);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TEXTRANGE
+    {
+        public CHARRANGE chrg;
+        public IntPtr lpstrText;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetUpdateRect(IntPtr hWnd, out RECT rect, bool erase);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref TEXTRANGE lParam);
+
     protected override void OnTextChanged(EventArgs e)
     {
         base.OnTextChanged(e);
@@ -447,7 +614,10 @@ internal sealed class EditorBox : RichTextBox
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
             _restyleTimer.Dispose();
+            _markTimer.Dispose();
+        }
         base.Dispose(disposing);
     }
 
