@@ -23,7 +23,15 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Theme.Start();
         Updater.RemoveOldFilesLater();
-        Application.Run(new MainForm(args));
+        DeskInfo.AddProgram();
+        try
+        {
+            Application.Run(new MainForm(args));
+        }
+        finally
+        {
+            DeskInfo.DeleteProgram();
+        }
     }
 
     /// <summary>The full path, as seen from the folder this process was started in.</summary>

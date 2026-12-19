@@ -336,6 +336,8 @@ internal sealed class PreviewPanel : Panel
               .j-c { color: #8c959f; }
               .x-err { margin: 0 0 12px; padding: 8px 12px; color: #82071e; background: #ffebe9;
                        border: 1px solid #ff8182; border-radius: 6px; }
+              ::highlight(same) { background-color: rgba(255, 190, 0, 0.4); }
+              body.dark ::highlight(same) { background-color: rgba(255, 215, 90, 0.35); }
               body.dark { background: #1e1e1e; color: #d6d9dd; color-scheme: dark; }
               body.dark h1, body.dark h2 { border-bottom-color: #3d444d; }
               body.dark a { color: #6cb6ff; }
@@ -406,6 +408,70 @@ internal sealed class PreviewPanel : Panel
                 });
               }
               watchKeys(document);
+              // While text is selected, the other places that read the same are marked. They are ranges
+              // given to the browser to paint (CSS highlights): the page itself is not changed.
+              let markTimer = 0;
+              function markWindow() {
+                return (document.body.classList.contains('page') && frame && frame.contentWindow) || window;
+              }
+              function clearMarks(w) {
+                try { if (w.CSS && w.CSS.highlights) w.CSS.highlights.delete('same'); } catch (error) { }
+              }
+              function markSame() {
+                markTimer = 0;
+                const w = markWindow();
+                clearMarks(w);
+                if (!w.CSS || !w.CSS.highlights || !w.Highlight) return;
+                const selection = w.getSelection();
+                if (!selection || selection.isCollapsed) return;
+                // Within one line, not only blanks, and not long.
+                const selected = selection.toString();
+                if (/[\r\n]/.test(selected) || !selected.trim() || selected.length > 200) return;
+                const needle = selected.replace(/\s/g, ' ');
+
+                // All the text in order, with where each piece of it starts: what is selected may run
+                // over several pieces (bold inside a sentence, for one).
+                const root = w === window ? content : w.document.body;
+                if (!root) return;
+                const walker = w.document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                const pieces = [];
+                let text = '';
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                  const parent = node.parentElement;
+                  if (parent && /^(SCRIPT|STYLE)$/.test(parent.tagName)) continue;
+                  pieces.push({ node, start: text.length });
+                  text += node.data;
+                  if (text.length > 2000000) return;
+                }
+                text = text.replace(/\s/g, ' ');
+
+                const own = selection.rangeCount ? selection.getRangeAt(0) : null;
+                const ranges = [];
+                let first = 0;
+                for (let at = text.indexOf(needle); at >= 0 && ranges.length < 5000; at = text.indexOf(needle, at + needle.length)) {
+                  const end = at + needle.length;
+                  while (first + 1 < pieces.length && pieces[first + 1].start <= at) first++;
+                  let last = first;
+                  while (last + 1 < pieces.length && pieces[last + 1].start < end) last++;
+                  const range = w.document.createRange();
+                  range.setStart(pieces[first].node, at - pieces[first].start);
+                  range.setEnd(pieces[last].node, end - pieces[last].start);
+                  // The selection itself shows as selected.
+                  if (own && range.compareBoundaryPoints(Range.START_TO_START, own) === 0 && range.compareBoundaryPoints(Range.END_TO_END, own) === 0) continue;
+                  ranges.push(range);
+                }
+                try {
+                  if (ranges.length) w.CSS.highlights.set('same', new w.Highlight(...ranges));
+                } catch (error) { }
+              }
+              function watchSelection(doc) {
+                doc.addEventListener('selectionchange', () => {
+                  // Not at every step of dragging over the text: once the selection has settled.
+                  clearTimeout(markTimer);
+                  markTimer = setTimeout(markSame, 200);
+                });
+              }
+              watchSelection(document);
               // Selects the next or previous place where the text is, going round at the end, and brings it
               // into view. An HTML file is searched in its frame, which this page scrolls.
               function findText(text, matchCase, backward) {
@@ -445,6 +511,8 @@ internal sealed class PreviewPanel : Panel
                   showPage(e.data.html);
                 } else {
                   frame = null;
+                  // The marks point into the text that is replaced.
+                  clearMarks(window);
                   content.innerHTML = e.data.html;
                 }
                 if (e.data.reset) window.scrollTo(0, 0);
@@ -476,6 +544,10 @@ internal sealed class PreviewPanel : Panel
                     fitFrame();
                     new ResizeObserver(fitFrame).observe(inner.documentElement);
                     watchKeys(inner);
+                    watchSelection(inner);
+                    const markStyle = inner.createElement('style');
+                    markStyle.textContent = '::highlight(same) { background-color: rgba(255, 190, 0, 0.4); }';
+                    (inner.head || inner.documentElement).appendChild(markStyle);
                     inner.addEventListener('click', e => {
                       const link = e.target.closest && e.target.closest('a[href]');
                       if (!link) return;

@@ -150,6 +150,7 @@ internal sealed class MainForm : Form
     private readonly StatusStrip _status = new();
     private readonly ToolStripStatusLabel _messageLabel = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripStatusLabel _positionLabel = new();
+    private readonly ToolStripStatusLabel _fontLabel = new() { Visible = false };
     private readonly ToolStripStatusLabel _modeLabel = new();
     private readonly ToolStripStatusLabel _newLineLabel = new();
     private readonly ContextMenuStrip _newLineMenu = new();
@@ -177,6 +178,19 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem _updateItem = null!;
     private readonly CancellationTokenSource _closed = new();
     private bool _closingForUpdate;
+
+    // Says in the status bar that a newer version is out. Looked up after the start, and once a day.
+    private readonly ToolStripStatusLabel _newVersionLabel = new()
+    {
+        Visible = false,
+        IsLink = true,
+        LinkBehavior = LinkBehavior.HoverUnderline,
+        Padding = new Padding(6, 0, 6, 0),
+        ToolTipText = "눌러서 업데이트",
+    };
+    private readonly System.Windows.Forms.Timer _versionTimer = new() { Interval = 24 * 60 * 60 * 1000 };
+    private bool _lookingForVersion;
+
     private bool _wordWrap = true;
     private int _untitledCount;
 
@@ -227,9 +241,11 @@ internal sealed class MainForm : Form
 
         _status.Items.AddRange(new ToolStripItem[]
         {
-            _messageLabel, _positionLabel, _modeLabel, _newLineLabel, _encodingLabel,
+            _messageLabel, _newVersionLabel, _positionLabel, _fontLabel, _modeLabel, _newLineLabel, _encodingLabel,
         });
-        foreach (ToolStripStatusLabel label in new[] { _positionLabel, _modeLabel, _newLineLabel, _encodingLabel })
+        _newVersionLabel.Click += (_, _) => CheckForUpdate();
+        ColorNewVersionLabel();
+        foreach (ToolStripStatusLabel label in new[] { _positionLabel, _fontLabel, _modeLabel, _newLineLabel, _encodingLabel })
         {
             label.BorderSides = ToolStripStatusLabelBorderSides.Left;
             label.Padding = new Padding(6, 0, 6, 0);
@@ -660,9 +676,52 @@ internal sealed class MainForm : Form
             WindowState = FormWindowState.Maximized;
     }
 
+    /// <summary>The default color of a link cannot be read on a dark status bar.</summary>
+    private void ColorNewVersionLabel() =>
+        _newVersionLabel.LinkColor = _newVersionLabel.ActiveLinkColor = _newVersionLabel.VisitedLinkColor =
+            Theme.Pick(Color.FromArgb(0, 102, 204), Color.FromArgb(108, 182, 255));
+
+    /// <summary>
+    /// Asks GitHub for the latest version, without a word if that fails or there is nothing new:
+    /// nobody asked. A newer version is named in the status bar until the program is updated.
+    /// </summary>
+    private async void LookForNewVersion()
+    {
+        if (_lookingForVersion || IsDisposed)
+            return;
+
+        _lookingForVersion = true;
+        try
+        {
+            ReleaseInfo latest = await Updater.GetLatestAsync(_closed.Token);
+            if (IsDisposed)
+                return;
+
+            bool newer = latest.Version > Updater.CurrentVersion;
+            _newVersionLabel.Text = newer ? $"새 버전 {latest.Version}이 있습니다" : "";
+            _newVersionLabel.Visible = newer;
+        }
+        catch (Exception ex) when (ex is UpdateException or OperationCanceledException or ObjectDisposedException)
+        {
+            // Not reachable now: the next day asks again.
+        }
+        finally
+        {
+            _lookingForVersion = false;
+        }
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+
+        // The main window looks: it is the one the program is updated from.
+        if (_mainWindow is null)
+        {
+            _versionTimer.Tick += (_, _) => LookForNewVersion();
+            _versionTimer.Start();
+            LookForNewVersion();
+        }
 
         // A window that a tab was dragged out into has its tab already, and nothing of the last session.
         if (_mainWindow is not null)
@@ -809,6 +868,7 @@ internal sealed class MainForm : Form
     {
         // Stops an update check or download that is still running.
         _closed.Cancel();
+        _versionTimer.Dispose();
 
         // Only the main window is remembered.
         if (_mainWindow is not null)
@@ -2077,6 +2137,7 @@ internal sealed class MainForm : Form
         _find = null;
         // The status bar is drawn by the visual style, which has no dark look.
         _status.RenderMode = Theme.Dark ? ToolStripRenderMode.ManagerRenderMode : ToolStripRenderMode.System;
+        ColorNewVersionLabel();
         foreach (DocPage page in Pages)
         {
             page.BackColor = page.Editor.BackColor;
@@ -2119,10 +2180,19 @@ internal sealed class MainForm : Form
         SyncPreview();
     }
 
+    /// <summary>Shows the name of the font in the status bar, or hides its place there if there is none.</summary>
+    private void ShowFontName(string name)
+    {
+        _fontLabel.Text = name;
+        _fontLabel.ToolTipText = name.Length > 0 ? "입력 위치의 글꼴" : "";
+        _fontLabel.Visible = name.Length > 0;
+    }
+
     private void UpdatePosition()
     {
         if (_tabs.SelectedTab is HexPage hex)
         {
+            ShowFontName("");
             _positionLabel.Text = hex.FieldCount is { } fields
                 ? $"{fields:N0}줄"
                 : $"페이지 {hex.View.PageIndex + 1:N0} / {hex.View.PageCount:N0}";
@@ -2132,10 +2202,14 @@ internal sealed class MainForm : Form
         if (Current is not { } page || !page.Editor.IsHandleCreated)
         {
             _positionLabel.Text = "";
+            ShowFontName("");
             return;
         }
 
         EditorBox editor = page.Editor;
+        // The font that text typed at the caret gets. A selection in more than one font has none to name.
+        using (Font? font = editor.SelectionFont)
+            ShowFontName(font?.Name ?? "여러 글꼴");
         int caret = editor.SelectionStart;
         int line = editor.GetLineFromCharIndex(caret);
         int column = caret - editor.GetFirstCharIndexFromLine(line);
