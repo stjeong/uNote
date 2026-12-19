@@ -1,75 +1,80 @@
-using System.ComponentModel;
-using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace uNote;
 
 /// <summary>
-/// Tells DeskInfo that this program runs, and that it has ended: "DeskInfo.exe --add-program uNote pid"
-/// and "DeskInfo.exe --del-program pid". Only where DeskInfo is registered in the Start menu.
+/// Tells DeskInfo that this program runs, and that it has ended, with WM_COPYDATA to the window of
+/// DeskInfo. That window is known from the message DeskInfo sends about its theme, which carries the
+/// handle: the answer to the question asked at the start, or a change of its setting later on.
 /// </summary>
 internal static class DeskInfo
 {
-    private static string? _shortcut;
-    private static bool _added;
+    // As DeskInfo defines them: the command is in dwData, the data is JSON in UTF-8.
+    private const int CMD_ADD_PROGRAM = 1;   // { "name": "<program name>", "pid": <process id> }
+    private const int CMD_DEL_PROGRAM = 2;   // { "pid": <process id> }
+    private const int WM_COPYDATA = 0x004A;
 
-    /// <summary>Called when the program has started.</summary>
-    public static void AddProgram()
+    /// <summary>The window of DeskInfo, as its last message about the theme gave it. 0: not heard of yet.</summary>
+    public static nint Window { get; private set; }
+
+    /// <summary>The window that was told that this program runs. 0: none.</summary>
+    private static nint _addedTo;
+
+    /// <summary>
+    /// Takes the handle that came with the message about the theme, and tells that window that this
+    /// program runs, unless it was told already. A DeskInfo that was started again is told again.
+    /// </summary>
+    public static void SetWindow(nint window)
     {
-        _shortcut = FindShortcut();
-        if (_shortcut is null)
+        if (window == 0 || !IsWindow(window))
             return;
 
-        _added = Run($"--add-program uNote {Environment.ProcessId}");
+        Window = window;
+        if (_addedTo != window && Send(window, CMD_ADD_PROGRAM, $"{{\"name\":\"uNote\",\"pid\":{Environment.ProcessId}}}"))
+            _addedTo = window;
     }
 
     /// <summary>Called when the program ends. Nothing to take back if nothing was added.</summary>
     public static void DeleteProgram()
     {
-        if (!_added)
-            return;
-
-        _added = false;
-        Run($"--del-program {Environment.ProcessId}");
+        nint window = _addedTo;
+        _addedTo = 0;
+        if (window != 0 && IsWindow(window))
+            Send(window, CMD_DEL_PROGRAM, $"{{\"pid\":{Environment.ProcessId}}}");
     }
 
-    /// <summary>The shortcut of DeskInfo in the Start menu of the user or of all users. Null if there is none.</summary>
-    private static string? FindShortcut()
+    /// <summary>True if DeskInfo did what was asked.</summary>
+    private static bool Send(nint window, int command, string json)
     {
-        foreach (Environment.SpecialFolder programs in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms })
-        {
-            try
-            {
-                string folder = Environment.GetFolderPath(programs);
-                if (folder.Length > 0 && Directory.Exists(folder) &&
-                    Directory.EnumerateFiles(folder, "DeskInfo*.lnk", SearchOption.AllDirectories).FirstOrDefault() is { } shortcut)
-                    return shortcut;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // A folder that cannot be read counts as not having it.
-            }
-        }
-        return null;
-    }
-
-    /// <summary>Starts DeskInfo and does not wait for it. False if it could not be started.</summary>
-    private static bool Run(string arguments)
-    {
-        // DeskInfo.exe as the search path finds it. Not on the path: through its shortcut.
-        return Start(new ProcessStartInfo("DeskInfo.exe", arguments) { UseShellExecute = false, CreateNoWindow = true })
-            || (_shortcut is not null && Start(new ProcessStartInfo(_shortcut, arguments) { UseShellExecute = true }));
-    }
-
-    private static bool Start(ProcessStartInfo info)
-    {
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        nint buffer = Marshal.AllocHGlobal(bytes.Length);
         try
         {
-            using Process? process = Process.Start(info);
-            return true;
+            Marshal.Copy(bytes, 0, buffer, bytes.Length);
+            var data = new COPYDATASTRUCT { dwData = command, cbData = bytes.Length, lpData = buffer };
+            // Not for ever: a DeskInfo that hangs is passed over.
+            const uint AbortIfHung = 0x0002;
+            return SendMessageTimeout(window, WM_COPYDATA, 0, ref data, AbortIfHung, 2000, out nint result) != 0 && result == 1;
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
+        finally
         {
-            return false;
+            Marshal.FreeHGlobal(buffer);
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COPYDATASTRUCT
+    {
+        public nint dwData;
+        public int cbData;
+        public nint lpData;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern nint SendMessageTimeout(nint window, int message, nint wParam, ref COPYDATASTRUCT lParam,
+        uint flags, uint timeout, out nint result);
 }

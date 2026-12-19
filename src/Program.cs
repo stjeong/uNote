@@ -24,7 +24,7 @@ internal static class Program
         Theme.Start();
         EditorFont.Start();
         Updater.RemoveOldFilesLater();
-        DeskInfo.AddProgram();
+        // DeskInfo is told that this program runs once its window is known: see MainForm.WndProc.
         try
         {
             Application.Run(new MainForm(args));

@@ -535,6 +535,8 @@ internal sealed class MainForm : Form
             // within the message, as the windows are made again when the theme changes.
             if (_mainWindow is null)
             {
+                // lParam: the window of DeskInfo, which is then told that this program runs.
+                DeskInfo.SetWindow(m.LParam);
                 bool dark = m.WParam != 0;
                 BeginInvoke(() => ChangeTheme(() => Theme.SetDeskInfoTheme(dark)));
             }
