@@ -418,6 +418,7 @@ internal sealed class MainForm : Form
         _darkItem = Item("다크 테마(&D)", Keys.None, ToggleDark);
         _darkItem.Checked = Theme.Dark;
         view.DropDownItems.Add(_darkItem);
+        view.DropDownItems.Add(Item("글꼴(&F)...", Keys.None, ChooseFont));
         _hexItem = Item("HEX 덤프로 보기(&H)", Keys.None, ToggleHexDump);
         view.DropDownItems.Add(new ToolStripSeparator());
         view.DropDownItems.Add(_hexItem);
@@ -2106,6 +2107,34 @@ internal sealed class MainForm : Form
         Theme.Set(!Theme.Dark);
         foreach (MainForm window in windows)
             window.ApplyTheme();
+
+        foreach ((DocPage page, bool was) in dirty)
+        {
+            if (page.Dirty != was && !page.IsDisposed)
+            {
+                page.Dirty = was;
+                page.UpdateTitle();
+            }
+        }
+        foreach (MainForm window in windows)
+            window.UpdateUi();
+    }
+
+    /// <summary>Asks for the fonts of the editors, and applies them in every window of this process.</summary>
+    private void ChooseFont()
+    {
+        using var dialog = new FontForm();
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        float oldSize = EditorFont.Size;
+        EditorFont.Set(dialog.Western, dialog.Hangul, dialog.Points);
+
+        List<MainForm> windows = Application.OpenForms.OfType<MainForm>().ToList();
+        // A change of the font is not a change of the text: what was unsaved before is noted.
+        var dirty = windows.SelectMany(window => window.Pages).ToDictionary(page => page, page => page.Dirty);
+        foreach (DocPage page in dirty.Keys)
+            page.Editor.ApplyEditorFont(oldSize);
 
         foreach ((DocPage page, bool was) in dirty)
         {

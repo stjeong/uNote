@@ -26,7 +26,7 @@ internal sealed class EditorBox : RichTextBox
 
     public EditorBox()
     {
-        Font = new Font("Consolas", 11f);
+        Font = new Font(EditorFont.Western, EditorFont.Size);
         BorderStyle = BorderStyle.None;
         Dock = DockStyle.Fill;
         DetectUrls = false;
@@ -304,6 +304,7 @@ internal sealed class EditorBox : RichTextBox
         if (!IsHandleCreated || IsDisposed)
             return;
 
+        string? hangulFace = AssociateHangulFont();
         float basePoints = Font.SizeInPoints;
         string monoFace = Font.Name;
         List<StyleSpan>? spans = _markdownMode ? MarkdownStyler.Parse(Text) : null;
@@ -318,6 +319,18 @@ internal sealed class EditorBox : RichTextBox
         _quiet++;
         try
         {
+            if (hangulFace is not null)
+            {
+                // The control only shows Hangul in the font named to it from then on: what is there keeps
+                // its font. So all the text gets the font for Hangul first. The font set next, which has
+                // no Hangul, then takes over everything but the Hangul.
+                CHARFORMAT2 hangul = NewFormat();
+                hangul.dwMask = CFM_FACE | CFM_CHARSET;
+                hangul.bCharSet = HANGEUL_CHARSET;
+                hangul.szFaceName = hangulFace.Length > 31 ? hangulFace[..31] : hangulFace;
+                SendMessage(Handle, EM_SETCHARFORMAT, SCF_ALL, ref hangul);
+            }
+
             CHARFORMAT2 all = NewFormat();
             all.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT |
                          CFM_SIZE | CFM_FACE | CFM_CHARSET | CFM_COLOR | CFM_BACKCOLOR;
@@ -330,7 +343,10 @@ internal sealed class EditorBox : RichTextBox
                 all.crTextColor = ColorTranslator.ToWin32(ForeColor);
             }
             all.yHeight = Twips(basePoints);
-            all.szFaceName = _markdownMode ? SystemFonts.MessageBoxFont?.Name ?? monoFace : monoFace;
+            // The font of Windows for messages has Hangul on a Korean system and would take it over:
+            // with a font chosen for Hangul, the text is set in one that has none.
+            all.szFaceName = !_markdownMode ? monoFace
+                : hangulFace is not null ? "Segoe UI" : SystemFonts.MessageBoxFont?.Name ?? monoFace;
             all.bCharSet = DEFAULT_CHARSET;
             SendMessage(Handle, EM_SETCHARFORMAT, SCF_ALL, ref all);
 
@@ -541,6 +557,10 @@ internal sealed class EditorBox : RichTextBox
 
     protected override void OnHandleCreated(EventArgs e)
     {
+        // Before the text is put into the new window: Hangul is shown in the font that is named by then.
+        _hangulAssociated = false;
+        AssociateHangulFont();
+
         _quiet++;
         try
         {
@@ -558,6 +578,56 @@ internal sealed class EditorBox : RichTextBox
         // A new window has lost all character formatting.
         if (_markdownMode)
             BeginInvoke(Restyle);
+    }
+
+    private bool _hangulAssociated;
+
+    /// <summary>
+    /// Tells the control which font to show Hangul in. It picks a font by itself for the text that the
+    /// font of the editor does not have: this names the one for Hangul.
+    /// </summary>
+    /// <returns>The font that Hangul is to be shown in. Null: the choice of the control stands.</returns>
+    private string? AssociateHangulFont()
+    {
+        if (!IsHandleCreated)
+            return null;
+
+        // Without a choice the control is left alone, unless it was told another font before.
+        string name = EditorFont.Hangul;
+        if (name.Length == 0)
+        {
+            if (!_hangulAssociated)
+                return null;
+            name = EditorFont.SystemHangul;
+        }
+        _hangulAssociated = EditorFont.Hangul.Length > 0;
+
+        CHARFORMAT2 format = NewFormat();
+        format.dwMask = CFM_FACE | CFM_CHARSET;
+        format.bCharSet = HANGEUL_CHARSET;
+        format.szFaceName = name.Length > 31 ? name[..31] : name;
+        SendMessage(Handle, EM_SETCHARFORMAT, SCF_ASSOCIATEFONT, ref format);
+        return name;
+    }
+
+    /// <summary>
+    /// Takes over the fonts of <see cref="EditorFont"/> after they were changed.
+    /// </summary>
+    /// <param name="oldSize">The size that was chosen before, in points.</param>
+    public void ApplyEditorFont(float oldSize)
+    {
+        // Relative to the size the font has now, which Windows Forms may have scaled for the screen.
+        float points = oldSize > 0 ? Font.SizeInPoints * EditorFont.Size / oldSize : EditorFont.Size;
+        if (Font.Name.Equals(EditorFont.Western, StringComparison.OrdinalIgnoreCase) && Math.Abs(Font.SizeInPoints - points) < 0.01f)
+        {
+            // Only the font for Hangul may be another one.
+            Restyle();
+            return;
+        }
+
+        Font old = Font;
+        Font = new Font(EditorFont.Western, points);   // The formatting follows: see OnFontChanged.
+        old.Dispose();
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
@@ -727,6 +797,8 @@ internal sealed class EditorBox : RichTextBox
 
     private const int SCF_SELECTION = 0x0001;
     private const int SCF_ALL = 0x0004;
+    private const int SCF_ASSOCIATEFONT = 0x0010;
+    private const byte HANGEUL_CHARSET = 129;
 
     private const uint CFM_BOLD = 0x00000001;
     private const uint CFM_ITALIC = 0x00000002;

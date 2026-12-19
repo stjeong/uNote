@@ -22,6 +22,7 @@ internal static class Program
         // Applies PerMonitorV2 (ApplicationHighDpiMode in the csproj) and visual styles.
         ApplicationConfiguration.Initialize();
         Theme.Start();
+        EditorFont.Start();
         Updater.RemoveOldFilesLater();
         DeskInfo.AddProgram();
         try
