@@ -68,6 +68,14 @@ internal static class EditorFont
         }
     }
 
+    /// <summary>Whether the letters of the font all have one width, as those of Consolas have.</summary>
+    public static bool IsFixedWidth(Font font)
+    {
+        const TextFormatFlags Flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+        return TextRenderer.MeasureText("iiiiiiii", font, System.Drawing.Size.Empty, Flags).Width ==
+               TextRenderer.MeasureText("WWWWWWWW", font, System.Drawing.Size.Empty, Flags).Width;
+    }
+
     /// <summary>The names of the installed fonts.</summary>
     public static List<string> AllFonts()
     {

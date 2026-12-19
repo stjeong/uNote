@@ -306,7 +306,10 @@ internal sealed class EditorBox : RichTextBox
 
         string? hangulFace = AssociateHangulFont();
         float basePoints = Font.SizeInPoints;
-        string monoFace = Font.Name;
+        // The text is in the font chosen for the editor, with or without Markdown formatting. Code in
+        // Markdown stays in a font with letters of one width, if the chosen one is not such a font.
+        string baseFace = Font.Name;
+        string monoFace = EditorFont.IsFixedWidth(Font) ? baseFace : EditorFont.DefaultWestern;
         List<StyleSpan>? spans = _markdownMode ? MarkdownStyler.Parse(Text) : null;
 
         var selection = new CHARRANGE();
@@ -343,10 +346,7 @@ internal sealed class EditorBox : RichTextBox
                 all.crTextColor = ColorTranslator.ToWin32(ForeColor);
             }
             all.yHeight = Twips(basePoints);
-            // The font of Windows for messages has Hangul on a Korean system and would take it over:
-            // with a font chosen for Hangul, the text is set in one that has none.
-            all.szFaceName = !_markdownMode ? monoFace
-                : hangulFace is not null ? "Segoe UI" : SystemFonts.MessageBoxFont?.Name ?? monoFace;
+            all.szFaceName = baseFace;
             all.bCharSet = DEFAULT_CHARSET;
             SendMessage(Handle, EM_SETCHARFORMAT, SCF_ALL, ref all);
 
