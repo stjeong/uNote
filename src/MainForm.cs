@@ -173,7 +173,8 @@ internal sealed class MainForm : Form
     private ToolStripMenuItem _previewItem = null!;
     private ToolStripMenuItem _markdownItem = null!;
     private ToolStripMenuItem _wordWrapItem = null!;
-    private ToolStripMenuItem _darkItem = null!;
+    private readonly Dictionary<ThemeMode, ToolStripMenuItem> _themeItems = [];
+    private static bool _askedDeskInfoTheme;
     private ToolStripMenuItem _hexItem = null!;
     private ToolStripMenuItem _updateItem = null!;
     private readonly CancellationTokenSource _closed = new();
@@ -415,9 +416,14 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(_markdownItem);
         view.DropDownItems.Add(_previewItem);
         view.DropDownItems.Add(_wordWrapItem);
-        _darkItem = Item("다크 테마(&D)", Keys.None, ToggleDark);
-        _darkItem.Checked = Theme.Dark;
-        view.DropDownItems.Add(_darkItem);
+        var theme = new ToolStripMenuItem("테마(&T)");
+        foreach ((ThemeMode mode, string text) in new[] { (ThemeMode.Light, "Light"), (ThemeMode.Dark, "Dark"), (ThemeMode.Default, "기본") })
+        {
+            _themeItems[mode] = Item(text, Keys.None, () => ChangeTheme(() => Theme.SetMode(mode)));
+            theme.DropDownItems.Add(_themeItems[mode]);
+        }
+        CheckThemeItem();
+        view.DropDownItems.Add(theme);
         view.DropDownItems.Add(Item("글꼴(&F)...", Keys.None, ChooseFont));
         _hexItem = Item("HEX 덤프로 보기(&H)", Keys.None, ToggleHexDump);
         view.DropDownItems.Add(new ToolStripSeparator());
@@ -458,6 +464,13 @@ internal sealed class MainForm : Form
     {
         base.OnHandleCreated(e);
         Remote.Mark(Handle, main: _mainWindow is null);
+
+        // Once, when the main window is made: DeskInfo is asked for its theme, and answers this window.
+        if (_mainWindow is null && !_askedDeskInfoTheme)
+        {
+            _askedDeskInfoTheme = true;
+            Theme.AskDeskInfo(Handle);
+        }
 
         // The menu of the title bar (right click on it) gets the command too.
         if (_mainWindow is not null && GetSystemMenu(Handle, false) is not 0 and var menu)
@@ -514,6 +527,17 @@ internal sealed class MainForm : Form
         if (m.Msg == Remote.WM_COPYDATA && Remote.Read(m.LParam) is var (command, path))
         {
             m.Result = AnswerRemote(command, path) ? 1 : 0;
+            return;
+        }
+        if (m.Msg == Theme.SetCurrentThemeMessage && m.Msg != 0)
+        {
+            // DeskInfo sends it to every window: the main window acts on it, for all of them. Not from
+            // within the message, as the windows are made again when the theme changes.
+            if (_mainWindow is null)
+            {
+                bool dark = m.WParam != 0;
+                BeginInvoke(() => ChangeTheme(() => Theme.SetDeskInfoTheme(dark)));
+            }
             return;
         }
         if (m.Msg == WM_SYSCOMMAND && (int)m.WParam == DockCommand && _mainWindow is not null)
@@ -2097,14 +2121,32 @@ internal sealed class MainForm : Form
             UpdateUi();
     }
 
-    /// <summary>Switches between the light and the dark theme, in every window of this process.</summary>
-    private void ToggleDark()
+    private void CheckThemeItem()
     {
+        foreach ((ThemeMode mode, ToolStripMenuItem item) in _themeItems)
+            item.Checked = mode == Theme.Mode;
+    }
+
+    /// <summary>
+    /// Changes the choice of the theme, or what DeskInfo says the theme is, and brings every window of
+    /// this process in line if the theme is another one after that.
+    /// </summary>
+    /// <param name="change">Makes the change. True if the theme itself changed.</param>
+    private void ChangeTheme(Func<bool> change)
+    {
+        if (IsDisposed)
+            return;
+
         List<MainForm> windows = Application.OpenForms.OfType<MainForm>().ToList();
         // Changing the colors of an editor counts as a change of its text: what was unsaved before is noted.
         var dirty = windows.SelectMany(window => window.Pages).ToDictionary(page => page, page => page.Dirty);
 
-        Theme.Set(!Theme.Dark);
+        if (!change())
+        {
+            foreach (MainForm window in windows)
+                window.CheckThemeItem();
+            return;
+        }
         foreach (MainForm window in windows)
             window.ApplyTheme();
 
@@ -2151,7 +2193,7 @@ internal sealed class MainForm : Form
     /// <summary>Brings what does not follow the system colors by itself in line with the theme.</summary>
     private void ApplyTheme()
     {
-        _darkItem.Checked = Theme.Dark;
+        CheckThemeItem();
         // The title bar, the scroll bars and the looks of the controls are chosen when their windows are
         // made: they are made again.
         if (IsHandleCreated)
