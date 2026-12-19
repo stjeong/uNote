@@ -58,6 +58,7 @@ internal sealed class EditorBox : RichTextBox
     /// <summary>Replaces the whole text without marking it as edited. Line breaks must be '\n'.</summary>
     public void LoadText(string text)
     {
+        AssociateHangulFont();
         _quiet++;
         try
         {
@@ -88,6 +89,7 @@ internal sealed class EditorBox : RichTextBox
             return;
         }
 
+        AssociateHangulFont();
         int start = SelectionStart;
         int length = SelectionLength;
         Point scroll = default;
@@ -592,6 +594,14 @@ internal sealed class EditorBox : RichTextBox
         if (!IsHandleCreated)
             return null;
 
+        // The font for Latin letters, too. Left to itself the control shows them in a font of its own
+        // (Calibri) where they follow Hangul: in a text that begins with Hangul, that is all of them.
+        CHARFORMAT2 latin = NewFormat();
+        latin.dwMask = CFM_FACE | CFM_CHARSET;
+        latin.bCharSet = ANSI_CHARSET;
+        latin.szFaceName = Font.Name.Length > 31 ? Font.Name[..31] : Font.Name;
+        SendMessage(Handle, EM_SETCHARFORMAT, SCF_ASSOCIATEFONT, ref latin);
+
         // Without a choice the control is left alone, unless it was told another font before.
         string name = EditorFont.Hangul;
         if (name.Length == 0)
@@ -799,6 +809,7 @@ internal sealed class EditorBox : RichTextBox
     private const int SCF_ALL = 0x0004;
     private const int SCF_ASSOCIATEFONT = 0x0010;
     private const byte HANGEUL_CHARSET = 129;
+    private const byte ANSI_CHARSET = 0;
 
     private const uint CFM_BOLD = 0x00000001;
     private const uint CFM_ITALIC = 0x00000002;
