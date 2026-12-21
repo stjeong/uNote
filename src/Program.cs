@@ -24,6 +24,10 @@ internal static class Program
         Theme.Start();
         EditorFont.Start();
         Updater.RemoveOldFilesLater();
+#if !DEBUG
+        // Not from a build for debugging, which would put itself in the place of the installed program.
+        FileAssociation.Register();
+#endif
         // DeskInfo is told that this program runs once its window is known: see MainForm.WndProc.
         try
         {
