@@ -119,6 +119,21 @@ internal static class Theme
 #pragma warning disable WFO5001 // The color mode is marked as experimental in .NET 9.
         Application.SetColorMode(Dark ? SystemColorMode.Dark : SystemColorMode.Classic);
 #pragma warning restore WFO5001
+        // The menus: in the light theme the item under the mouse gets a paler blue than Windows Forms
+        // gives it. The colors are read anew, as those of the dark theme differ.
+        ToolStripManager.Renderer = new ToolStripProfessionalRenderer(Dark ? new ProfessionalColorTable() : new LightMenuColors());
+    }
+
+    /// <summary>The colors of the menus in the light theme: a pale blue for the item the mouse is on.</summary>
+    private sealed class LightMenuColors : ProfessionalColorTable
+    {
+        private static readonly Color Selected = Color.FromArgb(229, 241, 251);
+        private static readonly Color Border = Color.FromArgb(180, 213, 240);
+
+        public override Color MenuItemSelected => Selected;
+        public override Color MenuItemSelectedGradientBegin => Selected;
+        public override Color MenuItemSelectedGradientEnd => Selected;
+        public override Color MenuItemBorder => Border;
     }
 
     /// <summary>The color for the light theme or the one for the dark theme, whichever is on.</summary>

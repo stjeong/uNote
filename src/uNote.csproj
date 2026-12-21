@@ -8,9 +8,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationVisualStyles>true</ApplicationVisualStyles>
+    <RollForward>Major</RollForward>
     <RootNamespace>uNote</RootNamespace>
     <AssemblyName>uNote</AssemblyName>
-    <Version>1.0.64</Version>
+    <Version>1.0.66</Version>
     <ApplicationIcon>uNote.ico</ApplicationIcon>
   </PropertyGroup>
 
