@@ -287,20 +287,7 @@ internal sealed class MainForm : Form
         _tabs.SelectedIndexChanged += (_, _) =>
         {
             UpdateUi();
-            Control? content = _tabs.SelectedTab switch
-            {
-                DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => null,
-                DocPage page => page.Editor,
-                HexPage hex => hex.View,
-                PdfPage pdf => pdf.Viewer,
-                SqlitePage sqlite => sqlite.QueryBox,
-                PfxPage pfx => pfx.FocusTarget,
-                _ => null,
-            };
-            if (content is not null)
-                BeginInvoke(() => content.Focus());
-            else if (_tabs.SelectedTab is DocPage)
-                BeginInvoke(_preview.FocusView);
+            FocusContentLater();
         };
         _tabs.MouseUp += OnTabsMouseUp;
         _tabs.CloseRequested += page => CloseTab(page);
@@ -738,9 +725,44 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// Gives the keyboard to what the selected tab shows, the editor as a rule, once the messages at hand
+    /// are done with. Without it the tabs themselves would have it, and there would be no caret.
+    /// </summary>
+    private void FocusContentLater()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        BeginInvoke(() =>
+        {
+            if (IsDisposed)
+                return;
+
+            Control? content = _tabs.SelectedTab switch
+            {
+                DocPage { PreviewOn: true, PreviewOnly: true, HasPreview: true } => null,
+                DocPage page => page.Editor,
+                HexPage hex => hex.View,
+                PdfPage pdf => pdf.Viewer,
+                SqlitePage sqlite => sqlite.QueryBox,
+                PfxPage pfx => pfx.FocusTarget,
+                _ => null,
+            };
+            if (content is not null)
+                content.Focus();
+            else if (_tabs.SelectedTab is DocPage)
+                _preview.FocusView();
+        });
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+
+        // The first tab is selected without a change of the selection: with one tab alone, nothing
+        // else would bring the keyboard to the editor when the window comes up.
+        FocusContentLater();
 
         // The main window looks: it is the one the program is updated from.
         if (_mainWindow is null)
