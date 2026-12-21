@@ -1103,15 +1103,18 @@ internal sealed class MainForm : Form
             try
             {
                 // Compared here, because the pattern "*.txt" of Windows also finds ".txt2" and the like.
-                names.AddRange(Directory.EnumerateFiles(directory)
-                    .Select(file => Path.GetFileName(file))
-                    .Where(name => Path.GetExtension(name).Equals(extension, StringComparison.OrdinalIgnoreCase)));
+                // The file changed last comes first. Files changed at the same time are in the order of their names.
+                names.AddRange(new DirectoryInfo(directory).EnumerateFiles()
+                    .Where(file => file.Extension.Equals(extension, StringComparison.OrdinalIgnoreCase))
+                    .Select(file => (file.Name, file.LastWriteTimeUtc))
+                    .OrderByDescending(file => file.LastWriteTimeUtc)
+                    .ThenBy(file => file.Name, StringComparer.CurrentCultureIgnoreCase)
+                    .Select(file => file.Name));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // The folder is gone or may not be read: nothing to list.
             }
-            names.Sort(StringComparer.CurrentCultureIgnoreCase);
 
             string currentName = Path.GetFileName(current);
             foreach (string name in names.Take(MaxSiblings))
