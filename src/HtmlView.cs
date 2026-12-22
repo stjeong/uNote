@@ -1,0 +1,2189 @@
+using System.ComponentModel;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace uNote;
+
+/// <summary>
+/// Draws a document given as HTML itself, without a browser: the HTML that Markdig makes of Markdown, and
+/// the outlines of XML and JSON. Text is laid out in lines and drawn with GDI; it can be selected, copied
+/// and searched, and the view scrolls along with the editor by the text lines its blocks come from.
+/// It knows the elements a Markdown file leads to, also those written as HTML in the file, but no CSS and
+/// no scripts: an HTML page is not for this view.
+/// </summary>
+[DesignerCategory("Code")]
+internal sealed class HtmlView : Control
+{
+    private const float BaseSize = 15f;
+    private const int Huge = 1 << 24;
+
+    private readonly VScrollBar _vbar = new() { Dock = DockStyle.Right, TabStop = false };
+    private readonly HScrollBar _hbar = new() { Dock = DockStyle.Bottom, TabStop = false, Visible = false };
+    private readonly FontCache _fonts = new();
+    private readonly ImageCache _images;
+
+    private HtmlNode? _root;
+    private string? _folder;
+    private double _zoom = 1;
+    private float _scale = 1;
+    private int _laidOutWidth = -1;
+    private bool _relayoutPending;
+    /// <summary>How long the last layout took, in milliseconds.</summary>
+    private long _layoutTime;
+    /// <summary>Runs out when the width has stopped changing: a long document is then laid out once, not at every step.</summary>
+    private readonly System.Windows.Forms.Timer _resizeTimer = new() { Interval = 150 };
+
+    // What the last layout made, in the coordinates of the document.
+    private List<Frag> _frags = [];
+    private List<Shape> _shapes = [];
+    private List<(int Line, int Top)> _anchors = [];
+    private Dictionary<string, int> _ids = [];
+    private string _flat = "";
+    private int _contentWidth, _contentHeight;
+    private int _lineCount = 1;
+
+    // The selection, as places in the text of the whole document. -1: none.
+    private int _anchor = -1, _caret = -1;
+    private List<(int Start, int End)> _marks = [];
+    private bool _selecting;
+    private string? _pressedLink;
+
+    /// <summary>The user scrolled: the text line now at the top edge.</summary>
+    public event Action<double>? LineScrolled;
+
+    /// <summary>A key the view has no use for. True if it was a shortcut of the program.</summary>
+    public event Func<Keys, bool>? ShortcutPressed;
+
+    public HtmlView()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true;
+        _images = new ImageCache(this);
+        _vbar.ValueChanged += (_, _) => Invalidate();
+        _hbar.ValueChanged += (_, _) => Invalidate();
+        _vbar.Scroll += (_, _) => RaiseScrolled();
+        _resizeTimer.Tick += (_, _) =>
+        {
+            _resizeTimer.Stop();
+            if (!IsDisposed && ViewWidth != _laidOutWidth)
+                Relayout(keepPlace: true);
+        };
+        _vbar.HandleCreated += (_, _) => ThemeBar(_vbar);
+        _hbar.HandleCreated += (_, _) => ThemeBar(_hbar);
+        Controls.Add(_vbar);
+        Controls.Add(_hbar);
+
+        var menu = new ContextMenuStrip();
+        ToolStripItem copy = menu.Items.Add("복사(&C)", null, (_, _) => CopySelection());
+        menu.Items.Add("모두 선택(&A)", null, (_, _) => SelectAll());
+        menu.Opening += (_, _) => copy.Enabled = HasSelection;
+        ContextMenuStrip = menu;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _resizeTimer.Dispose();
+            _images.Dispose();
+            _fonts.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    // ---------------------------------------------------------------- content
+
+    /// <summary>Shows the document. The place scrolled to is kept, unless it is to start at the top.</summary>
+    /// <param name="folder">The folder that relative paths of images are seen from.</param>
+    public void SetContent(HtmlNode root, string? folder, bool reset)
+    {
+        _root = root;
+        _folder = folder;
+        if (reset)
+        {
+            _anchor = _caret = -1;
+            _marks = [];
+        }
+        Relayout(keepPlace: !reset);
+        if (reset)
+        {
+            _vbar.Value = 0;
+            if (_hbar.Visible)
+                _hbar.Value = 0;
+        }
+    }
+
+    /// <summary>Lets go of the document, and of the images and fonts that were held for it.</summary>
+    public void Clear()
+    {
+        _root = null;
+        _frags = [];
+        _shapes = [];
+        _anchors = [];
+        _ids = [];
+        _flat = "";
+        _contentWidth = _contentHeight = 0;
+        _anchor = _caret = -1;
+        _marks = [];
+        _images.Clear();
+        _fonts.Clear();
+        UpdateBars();
+        Invalidate();
+    }
+
+    /// <summary>Makes everything larger (1) or smaller (-1) by a step, or sets the normal size (0).</summary>
+    public void Zoom(int direction)
+    {
+        double factor = direction == 0 ? 1 : _zoom * (direction > 0 ? 1.1 : 1 / 1.1);
+        if (Math.Abs(factor - 1) < 0.02)
+            factor = 1;
+        factor = Math.Clamp(factor, 0.3, 5);
+        if (factor == _zoom)
+            return;
+        _zoom = factor;
+        Relayout(keepPlace: true);
+    }
+
+    private int ViewWidth => Math.Max(0, ClientSize.Width - _vbar.Width);
+
+    private int ViewHeight => Math.Max(0, ClientSize.Height - (_hbar.Visible ? _hbar.Height : 0));
+
+    private int ScrollTop
+    {
+        get => _vbar.Value;
+        set => _vbar.Value = Math.Clamp(value, 0, Math.Max(0, _contentHeight - ViewHeight));
+    }
+
+    private int ScrollLeft => _hbar.Visible ? _hbar.Value : 0;
+
+    private void RelayoutSoon()
+    {
+        if (_relayoutPending || IsDisposed || !IsHandleCreated)
+            return;
+        _relayoutPending = true;
+        BeginInvoke(() =>
+        {
+            _relayoutPending = false;
+            if (!IsDisposed)
+                Relayout(keepPlace: true);
+        });
+    }
+
+    private void Relayout(bool keepPlace)
+    {
+        if (_root is null || !IsHandleCreated || ViewWidth <= 0)
+            return;
+
+        double line = keepPlace ? Convert(ScrollTop, toLine: true) : 0;
+        string before = _flat;
+        _scale = (float)(DeviceDpi / 96.0 * _zoom);
+        if (_fonts.Count > 200)
+            _fonts.Clear();
+        var colors = new Palette(Theme.Dark);
+        BackColor = colors.Back;
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        _images.BeginPass();
+        var engine = new Engine(this, colors, _scale, _folder);
+        int pad = (int)MathF.Round(24 * _scale);
+        _laidOutWidth = ViewWidth;
+        int height = engine.Run(_root, pad, Math.Max(ViewWidth - 2 * pad, (int)(80 * _scale)));
+        _images.EndPass();
+        _layoutTime = watch.ElapsedMilliseconds;
+
+        Sink sink = engine.Sink;
+        _frags = sink.Frags;
+        _shapes = sink.Shapes;
+        _anchors = sink.Anchors;
+        _ids = [];
+        foreach ((string id, int top) in sink.Ids)
+            _ids.TryAdd(id, top);
+        _flat = sink.Flat.ToString();
+        _contentHeight = height;
+        _contentWidth = sink.MaxRight + pad;
+        if (_flat != before)
+        {
+            _anchor = _caret = -1;
+            _marks = [];
+        }
+        UpdateBars();
+        if (keepPlace)
+            ScrollTop = (int)Math.Round(Convert(line, toLine: false));
+        Invalidate();
+    }
+
+    private void UpdateBars()
+    {
+        bool wide = _contentWidth > ViewWidth && _contentHeight > 0;
+        if (_hbar.Visible != wide)
+            _hbar.Visible = wide;
+        SetBar(_vbar, _contentHeight, ViewHeight);
+        if (wide)
+            SetBar(_hbar, _contentWidth, ViewWidth);
+    }
+
+    private void SetBar(ScrollBar bar, int content, int view)
+    {
+        bar.Minimum = 0;
+        bar.Maximum = Math.Max(0, content - 1);
+        bar.LargeChange = Math.Max(1, view);
+        bar.SmallChange = Math.Max(1, (int)(40 * _scale));
+        bar.Value = Math.Clamp(bar.Value, 0, Math.Max(0, content - view));
+        bar.Enabled = content > view;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Relayout(keepPlace: false);
+    }
+
+    /// <summary>The scroll bars are windows of their own, which Windows draws: dark with the dark theme.</summary>
+    private static void ThemeBar(Control bar) =>
+        SetWindowTheme(bar.Handle, Theme.Dark ? "DarkMode_Explorer" : null, null);
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (ViewWidth == _laidOutWidth)
+        {
+            UpdateBars();
+        }
+        else if (_layoutTime > 60)
+        {
+            // Too long to do at every step of dragging the edge of the window.
+            _resizeTimer.Stop();
+            _resizeTimer.Start();
+            UpdateBars();
+        }
+        else
+        {
+            Relayout(keepPlace: true);
+        }
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        // The fonts are made for the pixels of the screen, so all of it is laid out again.
+        Relayout(keepPlace: true);
+    }
+
+    // ---------------------------------------------------------------- scrolling with the editor
+
+    /// <summary>Scrolls to where the text line is shown. False if nothing is shown.</summary>
+    public bool ScrollToLine(double line, int lineCount)
+    {
+        if (_root is null || !IsHandleCreated)
+            return false;
+        _lineCount = Math.Max(1, lineCount);
+        ScrollTop = (int)Math.Round(Convert(line, toLine: false));
+        return true;
+    }
+
+    /// <summary>
+    /// From a place in the document to the text line shown there, or back. The blocks that know the line
+    /// they come from are the fixed points; between them the place is in proportion.
+    /// </summary>
+    private double Convert(double value, bool toLine)
+    {
+        var list = new List<(double Line, double Top)>(_anchors.Count + 2) { (0, 0) };
+        foreach ((int line, int top) in _anchors)
+        {
+            if (line > list[^1].Line && top > list[^1].Top)
+                list.Add((line, top));
+        }
+        if (_lineCount > list[^1].Line && _contentHeight > list[^1].Top)
+            list.Add((_lineCount, _contentHeight));
+        if (list.Count < 2)
+            return 0;
+
+        int i = 0;
+        while (i + 2 < list.Count && (toLine ? list[i + 1].Top : list[i + 1].Line) <= value)
+            i++;
+        (double fromA, double fromB) = toLine ? (list[i].Top, list[i + 1].Top) : (list[i].Line, list[i + 1].Line);
+        (double toA, double toB) = toLine ? (list[i].Line, list[i + 1].Line) : (list[i].Top, list[i + 1].Top);
+        double part = Math.Clamp((value - fromA) / (fromB - fromA), 0, 1);
+        return toA + part * (toB - toA);
+    }
+
+    private void RaiseScrolled() => LineScrolled?.Invoke(Convert(ScrollTop, toLine: true));
+
+    private void ScrollBy(int dy)
+    {
+        int before = ScrollTop;
+        ScrollTop = before + dy;
+        if (ScrollTop != before)
+            RaiseScrolled();
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        if (e is HandledMouseEventArgs handled)
+            handled.Handled = true;
+        if ((ModifierKeys & Keys.Control) != 0)
+        {
+            Zoom(Math.Sign(e.Delta));
+            return;
+        }
+        int step = (int)(e.Delta / 120.0 * Math.Max(1, SystemInformation.MouseWheelScrollLines) * 34 * _scale);
+        if ((ModifierKeys & Keys.Shift) != 0 && _hbar.Visible)
+            _hbar.Value = Math.Clamp(_hbar.Value - step, 0, Math.Max(0, _contentWidth - ViewWidth));
+        else
+            ScrollBy(-step);
+    }
+
+    // ---------------------------------------------------------------- keyboard
+
+    protected override bool IsInputKey(Keys keyData) =>
+        (keyData & Keys.KeyCode) is Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.PageUp or Keys.PageDown
+            or Keys.Home or Keys.End || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Handled)
+            return;
+
+        int line = (int)(40 * _scale);
+        int page = Math.Max(line, ViewHeight - line);
+        switch (e.KeyData)
+        {
+            case Keys.Up: ScrollBy(-line); break;
+            case Keys.Down: ScrollBy(line); break;
+            case Keys.PageUp or Keys.Shift | Keys.Space: ScrollBy(-page); break;
+            case Keys.PageDown or Keys.Space: ScrollBy(page); break;
+            case Keys.Home or Keys.Control | Keys.Home: ScrollBy(-_contentHeight); break;
+            case Keys.End or Keys.Control | Keys.End: ScrollBy(_contentHeight); break;
+            case Keys.Control | Keys.C or Keys.Control | Keys.Insert: CopySelection(); break;
+            case Keys.Control | Keys.A: SelectAll(); break;
+            default:
+                if (e.KeyCode is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin)
+                    return;
+                if (ShortcutPressed?.Invoke(e.KeyData) != true)
+                    return;
+                break;
+        }
+        e.Handled = e.SuppressKeyPress = true;
+    }
+
+    // ---------------------------------------------------------------- selection
+
+    private bool HasSelection => _anchor >= 0 && _caret >= 0 && _anchor != _caret;
+
+    private (int Start, int End) Selection => (Math.Min(_anchor, _caret), Math.Max(_anchor, _caret));
+
+    private void CopySelection()
+    {
+        if (!HasSelection)
+            return;
+        (int start, int end) = Selection;
+        string text = _flat[start..end].Replace("\n", "\r\n");
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (ExternalException)
+        {
+            // Another program holds the clipboard.
+        }
+    }
+
+    private void SelectAll()
+    {
+        if (_flat.Length == 0)
+            return;
+        (_anchor, _caret) = (0, _flat.Length);
+        _marks = [];
+        Invalidate();
+    }
+
+    /// <summary>
+    /// Selects the next or previous place where the text is, going round at the end, and brings it into view.
+    /// </summary>
+    public bool Find(string text, bool matchCase, bool backward)
+    {
+        if (text.Length == 0 || _flat.Length == 0)
+            return false;
+
+        StringComparison how = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        (int start, int end) = HasSelection ? Selection : (0, 0);
+        int found;
+        if (backward)
+        {
+            // The last place that ends before the selection.
+            found = start > 0 ? _flat.LastIndexOf(text, start - 1, how) : -1;
+            if (found < 0)
+                found = _flat.LastIndexOf(text, how);
+        }
+        else
+        {
+            found = end <= _flat.Length ? _flat.IndexOf(text, end, how) : -1;
+            if (found < 0)
+                found = _flat.IndexOf(text, how);
+        }
+        if (found < 0)
+            return false;
+
+        (_anchor, _caret) = (found, found + text.Length);
+        UpdateMarks();
+        if (FragOf(found) is { } frag && (frag.Y < ScrollTop || frag.Y + frag.Height > ScrollTop + ViewHeight))
+        {
+            ScrollTop = frag.Y - ViewHeight / 3;
+            RaiseScrolled();
+        }
+        Invalidate();
+        return true;
+    }
+
+    /// <summary>The piece of text that the place in the document's text is in.</summary>
+    private Frag? FragOf(int offset)
+    {
+        int low = 0, high = _frags.Count - 1;
+        while (low <= high)
+        {
+            int middle = (low + high) / 2;
+            Frag frag = _frags[middle];
+            if (offset < frag.FlatStart)
+                high = middle - 1;
+            else if (offset >= frag.FlatStart + frag.Text.Length)
+                low = middle + 1;
+            else
+                return frag;
+        }
+        return low < _frags.Count ? _frags[low] : null;
+    }
+
+    /// <summary>
+    /// While text within one line is selected, the other places that read the same are marked.
+    /// </summary>
+    private void UpdateMarks()
+    {
+        _marks = [];
+        if (!HasSelection)
+            return;
+        (int start, int end) = Selection;
+        if (end - start > 200)
+            return;
+        string needle = _flat[start..end];
+        if (needle.Contains('\n') || needle.Contains('\t') || string.IsNullOrWhiteSpace(needle))
+            return;
+
+        for (int at = _flat.IndexOf(needle, StringComparison.Ordinal); at >= 0 && _marks.Count < 5000;
+             at = _flat.IndexOf(needle, at + needle.Length, StringComparison.Ordinal))
+        {
+            if (at != start)
+                _marks.Add((at, at + needle.Length));
+        }
+    }
+
+    private Point ToDocument(Point client) => new(client.X + ScrollLeft, client.Y + ScrollTop);
+
+    /// <summary>The piece of text right at the point, or null.</summary>
+    private Frag? FragAt(Point point)
+    {
+        foreach (Frag frag in _frags)
+        {
+            if (point.Y >= frag.Y && point.Y < frag.Y + frag.Height && point.X >= frag.X && point.X < frag.X + frag.Width)
+                return frag;
+        }
+        return null;
+    }
+
+    private string? LinkAt(Point point)
+    {
+        if (FragAt(point) is { Href: { } href })
+            return href;
+        foreach (Shape shape in _shapes)
+        {
+            if (shape.Href is not null && shape.Rect.Contains(point))
+                return shape.Href;
+        }
+        return null;
+    }
+
+    /// <summary>The place in the document's text nearest to the point: by the line first, then along it.</summary>
+    private int OffsetAt(Point point)
+    {
+        Frag? best = null;
+        long bestDistance = long.MaxValue;
+        foreach (Frag frag in _frags)
+        {
+            long dy = point.Y < frag.Y ? frag.Y - point.Y : point.Y >= frag.Y + frag.Height ? point.Y - (frag.Y + frag.Height) + 1 : 0;
+            long dx = point.X < frag.X ? frag.X - point.X : point.X >= frag.X + frag.Width ? point.X - (frag.X + frag.Width) + 1 : 0;
+            long distance = dy * 100000 + dx;
+            if (distance < bestDistance)
+            {
+                (best, bestDistance) = (frag, distance);
+                if (distance == 0)
+                    break;
+            }
+        }
+        if (best is null)
+            return -1;
+
+        int[] sums = _fonts.Extents(best.Font, best.Text);
+        int x = point.X - best.X;
+        int index = 0;
+        while (index < best.Text.Length && (sums[index] + sums[index + 1]) / 2 <= x)
+            index++;
+        return best.FlatStart + index;
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        if (e.Button != MouseButtons.Left)
+            return;
+
+        Point point = ToDocument(e.Location);
+        _pressedLink = LinkAt(point);
+        int offset = OffsetAt(point);
+        if (offset < 0)
+            return;
+        if ((ModifierKeys & Keys.Shift) != 0 && _anchor >= 0)
+            _caret = offset;
+        else
+            _anchor = _caret = offset;
+        _selecting = true;
+        _marks = [];
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        Point point = ToDocument(e.Location);
+        if (_selecting && e.Button == MouseButtons.Left)
+        {
+            // Dragging over the edge scrolls.
+            if (e.Y < 0)
+                ScrollBy(e.Y / 2 - 1);
+            else if (e.Y > ViewHeight)
+                ScrollBy((e.Y - ViewHeight) / 2 + 1);
+            int offset = OffsetAt(ToDocument(e.Location));
+            if (offset >= 0 && offset != _caret)
+            {
+                _caret = offset;
+                Invalidate();
+            }
+            return;
+        }
+        Cursor = LinkAt(point) is not null ? Cursors.Hand : FragAt(point) is not null ? Cursors.IBeam : Cursors.Default;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || !_selecting)
+            return;
+
+        _selecting = false;
+        if (!HasSelection && _pressedLink is { } link && LinkAt(ToDocument(e.Location)) == link)
+        {
+            Open(link);
+            return;
+        }
+        UpdateMarks();
+        Invalidate();
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        int offset = OffsetAt(ToDocument(e.Location));
+        if (e.Button != MouseButtons.Left || offset < 0 || _flat.Length == 0)
+            return;
+
+        // The word at the place: letters and digits on both sides of it.
+        offset = Math.Min(offset, _flat.Length - 1);
+        if (!IsWordChar(_flat[offset]) && offset > 0 && IsWordChar(_flat[offset - 1]))
+            offset--;
+        if (!IsWordChar(_flat[offset]))
+            return;
+        int start = offset, end = offset + 1;
+        while (start > 0 && IsWordChar(_flat[start - 1]))
+            start--;
+        while (end < _flat.Length && IsWordChar(_flat[end]))
+            end++;
+        (_anchor, _caret) = (start, end);
+        _selecting = false;
+        UpdateMarks();
+        Invalidate();
+
+        static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+    }
+
+    private void Open(string link)
+    {
+        if (link.StartsWith('#'))
+        {
+            string id = Uri.UnescapeDataString(link[1..]);
+            if (_ids.TryGetValue(id, out int top))
+            {
+                ScrollTop = top;
+                RaiseScrolled();
+            }
+            return;
+        }
+        PreviewPanel.OpenExternal(link);
+    }
+
+    // ---------------------------------------------------------------- painting
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(BackColor);
+        if (_frags.Count == 0 && _shapes.Count == 0)
+            return;
+
+        int ox = -ScrollLeft, oy = -ScrollTop;
+        Rectangle clip = e.ClipRectangle;
+        clip.Offset(-ox, -oy);
+
+        foreach (Shape shape in _shapes)
+        {
+            if (shape.Rect.IntersectsWith(clip))
+                DrawShape(g, shape, ox, oy);
+        }
+
+        // Behind the text: the ground of code within a line, the marks, the selection.
+        g.SmoothingMode = SmoothingMode.None;
+        (int selStart, int selEnd) = HasSelection ? Selection : (-1, -1);
+        using var selBrush = new SolidBrush(Theme.Pick(Color.FromArgb(110, 0, 120, 215), Color.FromArgb(130, 70, 130, 220)));
+        using var markBrush = new SolidBrush(Theme.Pick(Color.FromArgb(102, 255, 190, 0), Color.FromArgb(90, 255, 215, 90)));
+        int padX = (int)MathF.Round(3 * _scale), padY = (int)MathF.Round(1 * _scale);
+        foreach (Frag frag in _frags)
+        {
+            int fragEnd = frag.FlatStart + frag.Text.Length;
+            if (frag.Y + frag.Height <= clip.Top || frag.Y >= clip.Bottom)
+                continue;
+            if (frag.Back != Color.Empty)
+            {
+                using var back = new SolidBrush(frag.Back);
+                g.FillRectangle(back, frag.X + ox - (frag.PadLeft ? padX : 0), frag.Y + oy - padY,
+                    frag.Width + (frag.PadLeft ? padX : 0) + (frag.PadRight ? padX : 0), frag.Height + 2 * padY);
+            }
+            if (_marks.Count > 0)
+            {
+                // The marks are in the order of the text: the first that can reach into this piece, and on.
+                for (int i = FirstMarkEndingAfter(frag.FlatStart); i < _marks.Count && _marks[i].Start < fragEnd; i++)
+                    FillRange(g, markBrush, frag, _marks[i].Start, _marks[i].End, ox, oy);
+            }
+            if (selStart < fragEnd && selEnd > frag.FlatStart)
+                FillRange(g, selBrush, frag, selStart, selEnd, ox, oy);
+        }
+
+        nint dc = g.GetHdc();
+        try
+        {
+            SetBkMode(dc, 1 /* TRANSPARENT */);
+            nint original = 0, selected = 0;
+            foreach (Frag frag in _frags)
+            {
+                if (frag.Y + frag.Height <= clip.Top || frag.Y >= clip.Bottom || frag.X + frag.Width <= clip.Left || frag.X >= clip.Right)
+                    continue;
+                if (frag.Font.Handle != selected)
+                {
+                    nint previous = SelectObject(dc, frag.Font.Handle);
+                    if (original == 0)
+                        original = previous;
+                    selected = frag.Font.Handle;
+                }
+                SetTextColor(dc, frag.Color.R | frag.Color.G << 8 | frag.Color.B << 16);
+                DrawText(dc, frag, ox, oy);
+            }
+            if (original != 0)
+                SelectObject(dc, original);
+        }
+        finally
+        {
+            g.ReleaseHdc(dc);
+        }
+    }
+
+    private void DrawText(nint dc, Frag frag, int ox, int oy)
+    {
+        const int Most = 4000;
+        if (frag.Text.Length <= Most)
+        {
+            ExtTextOutW(dc, frag.X + ox, frag.Y + oy, 0, 0, frag.Text, (uint)frag.Text.Length, 0);
+            return;
+        }
+        // A very long line, in parts: one call draws only so much.
+        int[] sums = _fonts.Extents(frag.Font, frag.Text);
+        SelectObject(dc, frag.Font.Handle);
+        for (int at = 0; at < frag.Text.Length; at += Most)
+        {
+            string part = frag.Text.Substring(at, Math.Min(Most, frag.Text.Length - at));
+            ExtTextOutW(dc, frag.X + ox + sums[at], frag.Y + oy, 0, 0, part, (uint)part.Length, 0);
+        }
+    }
+
+    private int FirstMarkEndingAfter(int offset)
+    {
+        int low = 0, high = _marks.Count;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (_marks[middle].End <= offset)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        return low;
+    }
+
+    private void FillRange(Graphics g, Brush brush, Frag frag, int start, int end, int ox, int oy)
+    {
+        int from = Math.Max(start - frag.FlatStart, 0), to = Math.Min(end - frag.FlatStart, frag.Text.Length);
+        if (from >= to)
+            return;
+        int[] sums = _fonts.Extents(frag.Font, frag.Text);
+        g.FillRectangle(brush, frag.X + sums[from] + ox, frag.Y + oy, sums[to] - sums[from], frag.Height);
+    }
+
+    private void DrawShape(Graphics g, Shape shape, int ox, int oy)
+    {
+        Rectangle r = shape.Rect;
+        r.Offset(ox, oy);
+        int radius = (int)MathF.Round(6 * _scale);
+        switch (shape.Kind)
+        {
+            case ShapeKind.Fill:
+                g.SmoothingMode = SmoothingMode.None;
+                using (var brush = new SolidBrush(shape.Color))
+                    g.FillRectangle(brush, r);
+                break;
+            case ShapeKind.Round or ShapeKind.RoundFrame:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = Rounded(r, radius))
+                using (var brush = new SolidBrush(shape.Color))
+                {
+                    g.FillPath(brush, path);
+                    if (shape.Kind == ShapeKind.RoundFrame)
+                    {
+                        using var pen = new Pen(shape.Color2, Math.Max(1, _scale));
+                        g.DrawPath(pen, path);
+                    }
+                }
+                break;
+            case ShapeKind.Dotted:
+                g.SmoothingMode = SmoothingMode.None;
+                using (var pen = new Pen(shape.Color, Math.Max(1, (int)_scale)) { DashStyle = DashStyle.Dot })
+                    g.DrawLine(pen, r.Left, r.Top, r.Left, r.Bottom);
+                break;
+            case ShapeKind.Image when shape.Image is not null:
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                try
+                {
+                    g.DrawImage(shape.Image, r);
+                }
+                catch (Exception ex) when (ex is ArgumentException or ExternalException or OutOfMemoryException)
+                {
+                    // The picture was let go of in the meantime: the next layout has it again.
+                }
+                g.PixelOffsetMode = PixelOffsetMode.Default;
+                break;
+            case ShapeKind.Disc:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var brush = new SolidBrush(shape.Color))
+                    g.FillEllipse(brush, r);
+                break;
+            case ShapeKind.Circle:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var pen = new Pen(shape.Color, Math.Max(1, _scale)))
+                    g.DrawEllipse(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+                break;
+            case ShapeKind.Square:
+                g.SmoothingMode = SmoothingMode.None;
+                using (var brush = new SolidBrush(shape.Color))
+                    g.FillRectangle(brush, r);
+                break;
+            case ShapeKind.Check or ShapeKind.Checked:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = Rounded(new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1), Math.Max(2, radius / 3)))
+                {
+                    if (shape.Kind == ShapeKind.Checked)
+                    {
+                        using var brush = new SolidBrush(shape.Color2);
+                        g.FillPath(brush, path);
+                        using var tick = new Pen(Color.White, Math.Max(1.5f, 1.6f * _scale));
+                        g.DrawLines(tick,
+                        [
+                            new PointF(r.X + r.Width * 0.22f, r.Y + r.Height * 0.52f),
+                            new PointF(r.X + r.Width * 0.42f, r.Y + r.Height * 0.72f),
+                            new PointF(r.X + r.Width * 0.78f, r.Y + r.Height * 0.28f),
+                        ]);
+                    }
+                    else
+                    {
+                        using var pen = new Pen(shape.Color, Math.Max(1, _scale));
+                        g.DrawPath(pen, path);
+                    }
+                }
+                break;
+        }
+    }
+
+    private static GraphicsPath Rounded(Rectangle r, int radius)
+    {
+        var path = new GraphicsPath();
+        int d = Math.Max(1, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+        if (r.Width <= 0 || r.Height <= 0)
+        {
+            path.AddRectangle(new Rectangle(r.X, r.Y, Math.Max(1, r.Width), Math.Max(1, r.Height)));
+            return path;
+        }
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    // ---------------------------------------------------------------- what a layout is made of
+
+    /// <summary>A piece of text in one font on one line.</summary>
+    private sealed class Frag
+    {
+        public int X, Y, Width;
+        public string Text = "";
+        public GdiFont Font = null!;
+        public Color Color, Back;
+        public bool PadLeft, PadRight;
+        public string? Href;
+        /// <summary>Where the piece begins in the text of the whole document.</summary>
+        public int FlatStart;
+        public int Height => Font.Height;
+    }
+
+    private enum ShapeKind { Fill, Round, RoundFrame, Dotted, Image, Disc, Circle, Square, Check, Checked }
+
+    private sealed class Shape
+    {
+        public ShapeKind Kind;
+        public Rectangle Rect;
+        public Color Color, Color2;
+        public Image? Image;
+        public string? Href;
+    }
+
+    /// <summary>What a layout puts out. One is filled for the view, others only to measure a table cell.</summary>
+    private sealed class Sink
+    {
+        public readonly List<Frag> Frags = [];
+        public readonly List<Shape> Shapes = [];
+        public readonly List<(int Line, int Top)> Anchors = [];
+        public readonly List<(string Id, int Top)> Ids = [];
+        public readonly StringBuilder Flat = new();
+        /// <summary>The right edge of what reaches farthest.</summary>
+        public int MaxRight;
+        /// <summary>The right edge that the widest thing that cannot be broken needs.</summary>
+        public int MinRight;
+
+        public (int Frags, int Shapes, int Anchors, int Ids) Mark() => (Frags.Count, Shapes.Count, Anchors.Count, Ids.Count);
+
+        /// <summary>Moves down all that was put out between the two marks.</summary>
+        public void Offset((int Frags, int Shapes, int Anchors, int Ids) from, (int Frags, int Shapes, int Anchors, int Ids) to, int dy)
+        {
+            for (int i = from.Frags; i < to.Frags; i++)
+                Frags[i].Y += dy;
+            for (int i = from.Shapes; i < to.Shapes; i++)
+                Shapes[i].Rect.Offset(0, dy);
+            for (int i = from.Anchors; i < to.Anchors; i++)
+                Anchors[i] = (Anchors[i].Line, Anchors[i].Top + dy);
+            for (int i = from.Ids; i < to.Ids; i++)
+                Ids[i] = (Ids[i].Id, Ids[i].Top + dy);
+        }
+
+        public void EndLine()
+        {
+            if (Flat.Length > 0 && Flat[^1] != '\n')
+                Flat.Append('\n');
+        }
+    }
+
+    private sealed class Palette(bool dark)
+    {
+        public readonly Color Back = dark ? Rgb(0x1e1e1e) : Color.White;
+        public readonly Color Text = dark ? Rgb(0xd6d9dd) : Rgb(0x1f2328);
+        public readonly Color Rule = dark ? Rgb(0x3d444d) : Rgb(0xd8dee4);
+        public readonly Color Border = dark ? Rgb(0x3d444d) : Rgb(0xd0d7de);
+        public readonly Color Link = dark ? Rgb(0x6cb6ff) : Rgb(0x0969da);
+        public readonly Color CodeBack = dark ? Rgb(0x343941) : Rgb(0xeff1f3);
+        public readonly Color PreBack = dark ? Rgb(0x2a2e34) : Rgb(0xf6f8fa);
+        public readonly Color Quote = dark ? Rgb(0x9aa4af) : Rgb(0x59636e);
+        public readonly Color MarkBack = dark ? Rgb(0x6b5200) : Rgb(0xfff8c5);
+        public readonly Color Dotted = dark ? Rgb(0x4a525c) : Rgb(0xc8d1da);
+        public readonly Color ErrorText = dark ? Rgb(0xffb3b3) : Rgb(0x82071e);
+        public readonly Color ErrorBack = dark ? Rgb(0x4a1f1f) : Rgb(0xffebe9);
+        public readonly Color ErrorBorder = dark ? Rgb(0x8a3a3a) : Rgb(0xff8182);
+
+        /// <summary>The color of a class of the XML and JSON outlines, and whether it is bold.</summary>
+        public (Color Color, bool Bold)? OfClass(string name) => name switch
+        {
+            "x-p" => (dark ? Rgb(0x8b949e) : Rgb(0x6e7781), false),
+            "x-n" => (dark ? Rgb(0x7ee787) : Rgb(0x116329), true),
+            "x-a" => (dark ? Rgb(0xffa657) : Rgb(0x953800), false),
+            "x-v" => (dark ? Rgb(0xa5d6ff) : Rgb(0x0a3069), false),
+            "x-t" => (Text, false),
+            "x-d" => (dark ? Rgb(0xd2a8ff) : Rgb(0x6639ba), false),
+            "x-c" => (dark ? Rgb(0x8b949e) : Rgb(0x8c959f), false),
+            "x-i" => (dark ? Rgb(0xd2a8ff) : Rgb(0x8250df), false),
+            "j-k" => (dark ? Rgb(0x79c0ff) : Rgb(0x0550ae), true),
+            "j-s" => (dark ? Rgb(0xa5d6ff) : Rgb(0x0a3069), false),
+            "j-n" => (dark ? Rgb(0xffa657) : Rgb(0x953800), false),
+            "j-b" => (dark ? Rgb(0xff7b72) : Rgb(0xcf222e), false),
+            "j-c" => (dark ? Rgb(0x8b949e) : Rgb(0x8c959f), false),
+            _ => null,
+        };
+
+        private static Color Rgb(int value) => Color.FromArgb(255, Color.FromArgb(value));
+    }
+
+    /// <summary>How text is to look. Handed down from an element to what is inside it.</summary>
+    private record struct Style(float Size, int Weight, bool Italic, bool Mono, bool Underline, bool Strike,
+        Color Color, Color Back, string? Href, int Shift, bool Pre, bool NoWrap, float LineHeight);
+
+    // ---------------------------------------------------------------- layout
+
+    /// <summary>Lays a document out for one width: blocks from top to bottom, text in lines.</summary>
+    private sealed class Engine(HtmlView view, Palette colors, float scale, string? folder)
+    {
+        public Sink Sink = new();
+
+        // Where the next block goes, and the margins between blocks: of two that meet, the larger one counts.
+        private int _y, _margin, _applied;
+        private bool _collapsing;
+
+        private static readonly HashSet<string> Blocks =
+        [
+            "address", "article", "aside", "blockquote", "center", "dd", "details", "div", "dl", "dt", "fieldset",
+            "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+            "nav", "ol", "p", "pre", "section", "summary", "table", "ul",
+        ];
+
+        private int Px(float css) => (int)MathF.Round(css * scale);
+
+        /// <summary>Returns the height of the document.</summary>
+        public int Run(HtmlNode root, int x, int width)
+        {
+            _y = Px(16);
+            _applied = Huge;
+            _collapsing = true;
+            var style = new Style(BaseSize, 400, false, false, false, false, colors.Text, Color.Empty, null, 0, false, false, 1.6f);
+            Children(root, x, width, style, 0);
+            return _y + Px(48);
+        }
+
+        private void Start(int top)
+        {
+            if (_collapsing)
+            {
+                int extra = Math.Max(0, top - _applied);
+                _y += extra;
+                _applied += extra;
+            }
+            else
+            {
+                int margin = Math.Max(_margin, top);
+                _y += margin;
+                _applied = margin;
+            }
+            _margin = 0;
+            _collapsing = true;
+        }
+
+        private void End(int bottom) => _margin = Math.Max(_margin, bottom);
+
+        private void Anchor(HtmlNode node)
+        {
+            if (node.Attributes is null)
+                return;
+            if (node.Attr("data-line") is { } line && int.TryParse(line, out int number))
+                Sink.Anchors.Add((number, _y));
+            if (node.Attr("id") is { Length: > 0 } id)
+                Sink.Ids.Add((id, _y));
+        }
+
+        private Shape Add(ShapeKind kind, Rectangle rect, Color color, Color color2 = default)
+        {
+            var shape = new Shape { Kind = kind, Rect = rect, Color = color, Color2 = color2 };
+            Sink.Shapes.Add(shape);
+            return shape;
+        }
+
+        private static bool HasAncestor(HtmlNode node, Func<HtmlNode, bool> test)
+        {
+            for (HtmlNode? up = node.Parent; up is not null; up = up.Parent)
+            {
+                if (test(up))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>0 left, 1 center, 2 right.</summary>
+        private static int AlignOf(HtmlNode node, int inherited)
+        {
+            string? value = node.Attr("align");
+            if (value is null && node.Attr("style") is { } css)
+            {
+                int at = css.IndexOf("text-align", StringComparison.OrdinalIgnoreCase);
+                if (at >= 0)
+                    value = css[(at + 10)..].TrimStart(' ', ':').Split(';')[0].Trim();
+            }
+            return value?.ToLowerInvariant() switch
+            {
+                "center" => 1,
+                "right" or "end" => 2,
+                "left" or "start" => 0,
+                _ => inherited,
+            };
+        }
+
+        private Style WithClasses(HtmlNode node, Style style)
+        {
+            if (node.Attr("class") is not { } classes)
+                return style;
+            foreach (string name in classes.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (colors.OfClass(name) is { } look)
+                {
+                    style = style with { Color = look.Color, Weight = look.Bold ? 600 : style.Weight };
+                    if (name is "x-d" or "x-c")
+                        style = style with { Pre = true };
+                }
+            }
+            return style;
+        }
+
+        /// <summary>The blocks inside the element one under the other; what is between them as lines of text.</summary>
+        private void Children(HtmlNode parent, int x, int width, Style style, int align)
+        {
+            List<HtmlNode>? inline = null;
+            foreach (HtmlNode child in parent.Children)
+            {
+                if (child.Tag is not null && Blocks.Contains(child.Tag))
+                {
+                    if (inline is not null)
+                    {
+                        Flow(inline, x, width, style, align);
+                        inline = null;
+                    }
+                    Block(child, x, width, style, align);
+                }
+                else
+                {
+                    (inline ??= []).Add(child);
+                }
+            }
+            if (inline is not null)
+                Flow(inline, x, width, style, align);
+        }
+
+        private void Block(HtmlNode node, int x, int width, Style style, int align)
+        {
+            align = AlignOf(node, align);
+            style = WithClasses(node, style);
+            int em = Px(style.Size);
+            switch (node.Tag)
+            {
+                case "p":
+                    Start(0);
+                    Anchor(node);
+                    Children(node, x, width, style, align);
+                    End(em);
+                    break;
+
+                case "h1" or "h2" or "h3" or "h4" or "h5" or "h6":
+                {
+                    float size = BaseSize * node.Tag switch { "h1" => 2f, "h2" => 1.5f, "h3" => 1.25f, "h4" => 1f, "h5" => 0.875f, _ => 0.85f };
+                    Start(Px(size * 1.4f));
+                    Anchor(node);
+                    Children(node, x, width, style with { Size = size, Weight = 600, LineHeight = 1.25f }, align);
+                    if (node.Tag is "h1" or "h2")
+                    {
+                        int line = Math.Max(1, Px(1));
+                        _y += Px(size * 0.3f);
+                        Add(ShapeKind.Fill, new Rectangle(x, _y, Math.Min(width, Huge), line), colors.Rule);
+                        _y += line;
+                    }
+                    End(Px(size * 0.6f));
+                    break;
+                }
+
+                case "ul" or "ol":
+                    List(node, x, width, style, align);
+                    break;
+
+                case "blockquote":
+                {
+                    Start(0);
+                    Anchor(node);
+                    int top = _y, bar = Math.Max(2, Px(4)), indent = bar + em;
+                    Children(node, x + indent, width - indent, style with { Color = colors.Quote }, align);
+                    Add(ShapeKind.Fill, new Rectangle(x, top, bar, _y - top), colors.Border);
+                    End(em);
+                    break;
+                }
+
+                case "pre":
+                {
+                    Start(0);
+                    Anchor(node);
+                    int top = _y, padX = Px(16), padY = Px(12);
+                    Shape back = Add(ShapeKind.Round, default, colors.PreBack);
+                    _y += padY;
+                    _collapsing = false;
+                    var code = style with { Mono = true, Size = style.Size * 0.9f, Weight = 400, Pre = true, NoWrap = true, LineHeight = 1.45f, Back = Color.Empty };
+                    int right = Flow(node.Children, x + padX, width - 2 * padX, code, 0, trimEnd: true);
+                    _y += padY;
+                    int boxWidth = Math.Max(width >= Huge / 2 ? 0 : width, right - x + padX);
+                    back.Rect = new Rectangle(x, top, boxWidth, _y - top);
+                    Sink.MaxRight = Math.Max(Sink.MaxRight, x + boxWidth);
+                    Sink.MinRight = Math.Max(Sink.MinRight, right + padX);
+                    End(em);
+                    break;
+                }
+
+                case "hr":
+                {
+                    int line = Math.Max(1, Px(1));
+                    Start(Px(22));
+                    Add(ShapeKind.Fill, new Rectangle(x, _y, Math.Min(width, Huge), line), colors.Border);
+                    _y += line;
+                    _collapsing = false;
+                    End(Px(22));
+                    break;
+                }
+
+                case "table":
+                    Table(node, x, width, style);
+                    break;
+
+                default:
+                    Box(node, x, width, style, align);
+                    break;
+            }
+        }
+
+        /// <summary>A block without a look of its own, and the blocks of the XML and JSON outlines.</summary>
+        private void Box(HtmlNode node, int x, int width, Style style, int align)
+        {
+            if (node.Tag == "center")
+                align = 1;
+            if (node.Tag is "summary" or "dt")
+                style = style with { Weight = 600 };
+            if (node.HasClass("xml"))
+                style = style with { Mono = true, Size = 14f, LineHeight = 1.5f, NoWrap = true };
+
+            Start(0);
+            Anchor(node);
+            int em = Px(style.Size);
+            if (node.HasClass("x-err"))
+            {
+                int top = _y, padX = Px(12), padY = Px(8);
+                Shape back = Add(ShapeKind.RoundFrame, default, colors.ErrorBack, colors.ErrorBorder);
+                _y += padY;
+                _collapsing = false;
+                Children(node, x + padX, width - 2 * padX, style with { Color = colors.ErrorText }, align);
+                _y += padY;
+                back.Rect = new Rectangle(x, top, width >= Huge / 2 ? Sink.MaxRight - x + padX : width, _y - top);
+                End(Px(12));
+                return;
+            }
+
+            bool inner = (node.HasClass("x-e") || node.HasClass("x-c") || node.HasClass("x-i")) &&
+                         HasAncestor(node, up => up.HasClass("x-e"));
+            if (inner)
+            {
+                // An element inside another one: moved in, with a dotted line down its left side.
+                int top = _y, gap = Px(style.Size * 0.5f), indent = gap + Px(style.Size * 1.5f);
+                Children(node, x + indent, width - indent, style, align);
+                Add(ShapeKind.Dotted, new Rectangle(x + gap, top, 1, _y - top), colors.Dotted);
+            }
+            else if (node.Tag == "dd")
+            {
+                Children(node, x + 2 * em, width - 2 * em, style, align);
+            }
+            else
+            {
+                Children(node, x, width, style, align);
+            }
+            End(0);
+        }
+
+        private void List(HtmlNode list, int x, int width, Style style, int align)
+        {
+            bool nested = HasAncestor(list, up => up.Tag == "li");
+            int level = 0;
+            for (HtmlNode? up = list.Parent; up is not null; up = up.Parent)
+            {
+                if (up.Tag is "ul" or "ol")
+                    level++;
+            }
+            int em = Px(style.Size);
+            int indent = 2 * em;
+            int number = list.Tag == "ol" ? (int.TryParse(list.Attr("start"), out int start) ? start : 1) : -1;
+
+            Start(0);
+            Anchor(list);
+            bool first = true;
+            foreach (HtmlNode item in list.Children)
+            {
+                if (item.Tag is null)
+                    continue;
+                if (item.Tag != "li")
+                {
+                    if (Blocks.Contains(item.Tag))
+                        Block(item, x + indent, width - indent, style, align);
+                    continue;
+                }
+
+                Start(first ? 0 : Px(style.Size * 0.25f));
+                first = false;
+                Anchor(item);
+                int top = _y, lineHeight = Px(style.Size * style.LineHeight);
+                if (item.HasClass("task-list-item"))
+                {
+                    // The box that stands for the mark is in the text of the item.
+                }
+                else if (number >= 0)
+                {
+                    string label = number + ".";
+                    GdiFont font = view.FontOf(style, cjk: false, scale);
+                    int[] sums = view._fonts.Extents(font, label);
+                    Sink.Frags.Add(new Frag
+                    {
+                        X = x + indent - Px(6) - sums[^1], Y = top + (lineHeight - font.Height) / 2, Width = sums[^1],
+                        Text = label, Font = font, Color = style.Color, FlatStart = Sink.Flat.Length,
+                    });
+                    Sink.Flat.Append(label).Append(' ');
+                }
+                else
+                {
+                    int size = Math.Max(3, Px(style.Size * 0.36f));
+                    ShapeKind kind = (level % 3) switch { 0 => ShapeKind.Disc, 1 => ShapeKind.Circle, _ => ShapeKind.Square };
+                    Add(kind, new Rectangle(x + indent - Px(style.Size * 0.5f) - size, top + (lineHeight - size) / 2 + 1, size, size), style.Color);
+                }
+                if (number >= 0)
+                    number++;
+                Children(item, x + indent, width - indent, style, align);
+                End(0);
+            }
+            End(nested ? 0 : em);
+        }
+
+        private void Table(HtmlNode table, int x, int width, Style style)
+        {
+            var rows = new List<List<HtmlNode>>();
+            Rows(table, rows);
+            int columns = 0;
+            foreach (List<HtmlNode> row in rows)
+                columns = Math.Max(columns, row.Count);
+            if (columns == 0)
+                return;
+
+            Start(0);
+            Anchor(table);
+            int border = Math.Max(1, Px(1)), padX = Px(13), padY = Px(6), em = Px(style.Size);
+
+            // How wide each column wants to be, and how narrow it can get.
+            int[] least = new int[columns], most = new int[columns];
+            foreach (List<HtmlNode> row in rows)
+            {
+                for (int c = 0; c < row.Count; c++)
+                {
+                    (int min, int max) = Measure(row[c], CellStyle(row[c], style));
+                    least[c] = Math.Max(least[c], min);
+                    most[c] = Math.Max(most[c], max);
+                }
+            }
+            long sumLeast = 0, sumMost = 0;
+            for (int c = 0; c < columns; c++)
+            {
+                most[c] = Math.Max(most[c], least[c]);
+                sumLeast += least[c];
+                sumMost += most[c];
+            }
+            int room = width - (columns + 1) * border - columns * 2 * padX;
+            int[] widths = new int[columns];
+            for (int c = 0; c < columns; c++)
+            {
+                widths[c] = width >= Huge / 2 || sumMost <= room ? most[c]
+                    : sumLeast >= room ? least[c]
+                    : least[c] + (int)((long)(most[c] - least[c]) * (room - sumLeast) / (sumMost - sumLeast));
+            }
+
+            int tableTop = _y, tableWidth = border;
+            foreach (int w in widths)
+                tableWidth += w + 2 * padX + border;
+            var rowTops = new List<int>();
+            foreach (List<HtmlNode> row in rows)
+            {
+                Anchor(row.Count > 0 && row[0].Parent is { } tr ? tr : table);
+                int rowTop = _y, contentTop = rowTop + border + padY;
+                rowTops.Add(rowTop);
+                int rowHeight = Px(style.Size * style.LineHeight);
+                var cells = new List<((int, int, int, int) From, (int, int, int, int) To, int Height, Shape? Back)>();
+                int cx = x + border;
+                for (int c = 0; c < columns; c++)
+                {
+                    HtmlNode? cell = c < row.Count ? row[c] : null;
+                    Shape? back = cell?.Tag == "th"
+                        ? Add(ShapeKind.Fill, new Rectangle(cx, rowTop + border, widths[c] + 2 * padX, 0), colors.PreBack)
+                        : null;
+                    (int, int, int, int) mark = Sink.Mark();
+                    int height = 0;
+                    if (cell is not null)
+                    {
+                        (_y, _margin, _applied, _collapsing) = (contentTop, 0, Huge, true);
+                        Children(cell, cx + padX, widths[c], CellStyle(cell, style), AlignOf(cell, cell.Tag == "th" ? 1 : 0));
+                        height = _y - contentTop;
+                    }
+                    cells.Add((mark, Sink.Mark(), height, back));
+                    rowHeight = Math.Max(rowHeight, height);
+                    // In the copied text the cells of a row are apart by a tab.
+                    if (c < columns - 1)
+                    {
+                        if (Sink.Flat.Length > 0 && Sink.Flat[^1] == '\n')
+                            Sink.Flat.Length--;
+                        Sink.Flat.Append('\t');
+                    }
+                    cx += widths[c] + 2 * padX + border;
+                }
+                // What is in a cell stands in the middle of the height of its row.
+                foreach (((int, int, int, int) from, (int, int, int, int) to, int height, Shape? back) in cells)
+                {
+                    if (rowHeight - height >= 2)
+                        Sink.Offset(from, to, (rowHeight - height) / 2);
+                    if (back is not null)
+                        back.Rect = new Rectangle(back.Rect.X, rowTop + border, back.Rect.Width, rowHeight + 2 * padY);
+                }
+                Sink.EndLine();
+                _y = contentTop + rowHeight + padY;
+            }
+
+            int bottom = _y;
+            foreach (int top in rowTops)
+                Add(ShapeKind.Fill, new Rectangle(x, top, tableWidth, border), colors.Border);
+            Add(ShapeKind.Fill, new Rectangle(x, bottom, tableWidth, border), colors.Border);
+            int lineX = x;
+            for (int c = 0; c <= columns; c++)
+            {
+                Add(ShapeKind.Fill, new Rectangle(lineX, tableTop, border, bottom - tableTop + border), colors.Border);
+                if (c < columns)
+                    lineX += widths[c] + 2 * padX + border;
+            }
+            _y = bottom + border;
+            (_margin, _collapsing) = (0, false);
+            Sink.MaxRight = Math.Max(Sink.MaxRight, x + tableWidth);
+            Sink.MinRight = Math.Max(Sink.MinRight, x + tableWidth);
+            End(em);
+        }
+
+        private static Style CellStyle(HtmlNode cell, Style style) => cell.Tag == "th" ? style with { Weight = 600 } : style;
+
+        private static void Rows(HtmlNode node, List<List<HtmlNode>> rows)
+        {
+            foreach (HtmlNode child in node.Children)
+            {
+                if (child.Tag == "tr")
+                {
+                    var cells = new List<HtmlNode>();
+                    foreach (HtmlNode cell in child.Children)
+                    {
+                        if (cell.Tag is "td" or "th")
+                            cells.Add(cell);
+                    }
+                    rows.Add(cells);
+                }
+                else if (child.Tag is "thead" or "tbody" or "tfoot")
+                {
+                    Rows(child, rows);
+                }
+            }
+        }
+
+        /// <summary>How narrow the content of a cell can get, and how wide it is when nothing breaks its lines.</summary>
+        private (int Least, int Most) Measure(HtmlNode cell, Style style)
+        {
+            (Sink sink, int y, int margin, int applied, bool collapsing) = (Sink, _y, _margin, _applied, _collapsing);
+            Sink = new Sink();
+            (_y, _margin, _applied, _collapsing) = (0, 0, Huge, true);
+            Children(cell, 0, Huge, style, 0);
+            (int least, int most) = (Sink.MinRight, Sink.MaxRight);
+            (Sink, _y, _margin, _applied, _collapsing) = (sink, y, margin, applied, collapsing);
+            return (least, most);
+        }
+
+        // ------------------------------------------------------------ lines of text
+
+        private enum ItemKind { Text, Break, Image, Check }
+
+        private sealed class Item
+        {
+            public ItemKind Kind;
+            public string Text = "";
+            public Style Style;
+            public GdiFont Font = null!;
+            public int[] Sums = [];
+            public Bitmap? Image;
+            public float CssWidth, CssHeight, Percent;
+            public int Width, Height;
+            public bool Checked;
+            public bool First, Last;
+        }
+
+        private struct Atom
+        {
+            public int Item, Start, End, Width, WidthTrimmed;
+            public bool BreakBefore;
+        }
+
+        /// <summary>
+        /// Sets the text of the nodes in lines, one under the other from where the layout is. Returns the right
+        /// edge of the longest line.
+        /// </summary>
+        private int Flow(List<HtmlNode> nodes, int x, int width, Style style, int align, bool trimEnd = false)
+        {
+            var items = new List<Item>();
+            bool space = true;
+            foreach (HtmlNode node in nodes)
+                Collect(node, style, items, ref space);
+            if (trimEnd)
+            {
+                // The line break that ends a code block is not a line of its own.
+                while (items.Count > 0 && items[^1].Kind == ItemKind.Break)
+                    items.RemoveAt(items.Count - 1);
+            }
+            if (!items.Exists(item => item.Kind is ItemKind.Image or ItemKind.Check || (item.Kind == ItemKind.Text && item.Text.Trim().Length > 0)))
+                return x;
+
+            Start(0);
+            bool noWrap = style.NoWrap || width >= Huge / 2;
+            int limit = Math.Max(width, Px(20));
+
+            // The pieces that a line can be broken between.
+            var atoms = new List<Atom>();
+            char previous = '\0';
+            bool afterObject = false;
+            for (int i = 0; i < items.Count; i++)
+            {
+                Item item = items[i];
+                switch (item.Kind)
+                {
+                    case ItemKind.Break:
+                        atoms.Add(new Atom { Item = i });
+                        (previous, afterObject) = ('\0', false);
+                        break;
+                    case ItemKind.Image or ItemKind.Check:
+                        if (item.Kind == ItemKind.Image)
+                            SizeImage(item, noWrap ? 0 : limit);
+                        atoms.Add(new Atom { Item = i, Width = item.Width, WidthTrimmed = item.Width, BreakBefore = true });
+                        (previous, afterObject) = (' ', true);
+                        break;
+                    default:
+                        string text = item.Text;
+                        if (item.Style.Pre)
+                        {
+                            atoms.Add(new Atom { Item = i, End = text.Length, Width = item.Sums[^1], WidthTrimmed = item.Sums[^1] });
+                            previous = text[^1];
+                            break;
+                        }
+                        for (int at = 0; at < text.Length;)
+                        {
+                            int from = at;
+                            if (IsCjk(text[at]))
+                                at++;
+                            else
+                                while (at < text.Length && text[at] != ' ' && !IsCjk(text[at]))
+                                    at++;
+                            int trimmed = at;
+                            while (at < text.Length && text[at] == ' ')
+                                at++;
+                            char first = text[from];
+                            bool canBreak = previous == ' ' || afterObject ||
+                                            (previous != '\0' && IsCjk(first) && !"([{<\"'“‘「『（".Contains(previous)) ||
+                                            (IsCjk(previous) && first != ' ' && !".,!?;:)]}>\"'”’」』）…".Contains(first));
+                            atoms.Add(new Atom
+                            {
+                                Item = i, Start = from, End = at, BreakBefore = canBreak,
+                                Width = item.Sums[at] - item.Sums[from], WidthTrimmed = item.Sums[trimmed] - item.Sums[from],
+                            });
+                            previous = text[at - 1];
+                            afterObject = false;
+                        }
+                        break;
+                }
+            }
+
+            int maxRight = x;
+            var line = new List<Atom>();
+            int lineWidth = 0, lastBreak = -1, word = 0;
+            foreach (Atom next in atoms)
+            {
+                Atom atom = next;
+                Item item = items[atom.Item];
+                if (item.Kind == ItemKind.Break)
+                {
+                    EmitLine(true);
+                    word = 0;
+                    continue;
+                }
+
+                if (!noWrap && line.Count > 0 && lineWidth + atom.WidthTrimmed > limit)
+                {
+                    if (atom.BreakBefore)
+                    {
+                        EmitLine(false);
+                    }
+                    else if (lastBreak > 0)
+                    {
+                        // The word that the piece belongs to goes to the next line as a whole.
+                        List<Atom> carried = line.GetRange(lastBreak, line.Count - lastBreak);
+                        line.RemoveRange(lastBreak, line.Count - lastBreak);
+                        foreach (Atom one in carried)
+                            lineWidth -= one.Width;
+                        EmitLine(false);
+                        line.AddRange(carried);
+                        foreach (Atom one in carried)
+                            lineWidth += one.Width;
+                    }
+                }
+                // A word longer than a line is broken where the line ends.
+                while (!noWrap && line.Count == 0 && item.Kind == ItemKind.Text && atom.WidthTrimmed > limit && atom.End - atom.Start > 1)
+                {
+                    int cut = atom.Start + 1;
+                    while (cut < atom.End - 1 && item.Sums[cut + 1] - item.Sums[atom.Start] <= limit)
+                        cut++;
+                    if (char.IsLowSurrogate(item.Text[cut]) && cut > atom.Start + 1)
+                        cut--;
+                    int partWidth = item.Sums[cut] - item.Sums[atom.Start];
+                    line.Add(new Atom { Item = atom.Item, Start = atom.Start, End = cut, Width = partWidth, WidthTrimmed = partWidth });
+                    lineWidth = partWidth;
+                    EmitLine(false);
+                    atom.WidthTrimmed -= partWidth;
+                    atom.Width -= partWidth;
+                    atom.Start = cut;
+                }
+
+                if (atom.BreakBefore)
+                    word = 0;
+                word += atom.WidthTrimmed;
+                Sink.MinRight = Math.Max(Sink.MinRight, x + Math.Min(word, noWrap && !style.NoWrap ? Px(style.Size * 12) : int.MaxValue));
+                if (atom.BreakBefore && line.Count > 0)
+                    lastBreak = line.Count;
+                line.Add(atom);
+                lineWidth += atom.Width;
+            }
+            if (line.Count > 0)
+                EmitLine(true);
+            else
+                Sink.EndLine();
+            End(0);
+            return maxRight;
+
+            void EmitLine(bool endsHere)
+            {
+                if (line.Count == 0)
+                {
+                    // An empty line.
+                    _y += Px(style.Size * style.LineHeight);
+                    _collapsing = false;
+                    if (endsHere)
+                        Sink.Flat.Append('\n');
+                    return;
+                }
+
+                int ascent = 0, descent = 0, height = 0;
+                foreach (Atom atom in line)
+                {
+                    Item item = items[atom.Item];
+                    if (item.Kind == ItemKind.Text)
+                    {
+                        ascent = Math.Max(ascent, item.Font.Ascent);
+                        descent = Math.Max(descent, item.Font.Descent);
+                        height = Math.Max(height, Px(item.Style.Size * item.Style.LineHeight));
+                    }
+                    else
+                    {
+                        ascent = Math.Max(ascent, item.Height);
+                    }
+                }
+                height = Math.Max(height, ascent + descent);
+                int baseline = _y + (height - ascent - descent) / 2 + ascent;
+                Atom last = line[^1];
+                int used = lineWidth - (last.Width - last.WidthTrimmed);
+                int cx = x + (align != 0 && width < Huge / 2 ? Math.Max(0, (width - used) * align / 2) : 0);
+                if (style.NoWrap && !style.Pre)
+                    Sink.MinRight = Math.Max(Sink.MinRight, cx + used);
+
+                for (int i = 0; i < line.Count; i++)
+                {
+                    Atom atom = line[i];
+                    Item item = items[atom.Item];
+                    if (item.Kind == ItemKind.Image)
+                    {
+                        Sink.Shapes.Add(new Shape
+                        {
+                            Kind = ShapeKind.Image, Image = item.Image, Href = item.Style.Href,
+                            Rect = new Rectangle(cx, baseline - item.Height, item.Width, item.Height),
+                        });
+                        cx += atom.Width;
+                        continue;
+                    }
+                    if (item.Kind == ItemKind.Check)
+                    {
+                        int box = item.Height;
+                        Sink.Shapes.Add(new Shape
+                        {
+                            Kind = item.Checked ? ShapeKind.Checked : ShapeKind.Check, Color = colors.Quote, Color2 = colors.Link,
+                            Rect = new Rectangle(cx, baseline - box + Px(1), box, box),
+                        });
+                        cx += atom.Width;
+                        continue;
+                    }
+
+                    // Pieces of the same text that follow each other are drawn as one.
+                    int end = atom.End, pieceWidth = atom.Width;
+                    while (i + 1 < line.Count && line[i + 1].Item == atom.Item && line[i + 1].Start == end)
+                    {
+                        i++;
+                        end = line[i].End;
+                        pieceWidth += line[i].Width;
+                    }
+                    int shift = item.Style.Shift > 0 ? -Px(item.Style.Size * 0.45f) : item.Style.Shift < 0 ? Px(item.Style.Size * 0.2f) : 0;
+                    string text = atom.Start == 0 && end == item.Text.Length ? item.Text : item.Text[atom.Start..end];
+                    Sink.Frags.Add(new Frag
+                    {
+                        X = cx, Y = baseline - item.Font.Ascent + shift, Width = pieceWidth, Text = text, Font = item.Font,
+                        Color = item.Style.Color, Back = item.Style.Back, Href = item.Style.Href, FlatStart = Sink.Flat.Length,
+                        PadLeft = item.First && atom.Start == 0, PadRight = item.Last && end == item.Text.Length,
+                    });
+                    Sink.Flat.Append(text);
+                    cx += pieceWidth;
+                }
+
+                maxRight = Math.Max(maxRight, cx);
+                Sink.MaxRight = Math.Max(Sink.MaxRight, cx - (last.Width - last.WidthTrimmed));
+                _y += height;
+                _collapsing = false;
+                if (endsHere)
+                    Sink.EndLine();
+                line.Clear();
+                (lineWidth, lastBreak) = (0, -1);
+            }
+        }
+
+        /// <summary>The size of a picture on the screen: as it is, or as the attributes say, and no wider than the line.</summary>
+        private void SizeImage(Item item, int limit)
+        {
+            float width = item.CssWidth * scale, height = item.CssHeight * scale;
+            if (item.Percent > 0 && limit > 0)
+            {
+                float wanted = limit * item.Percent / 100f;
+                height = width > 0 ? height * wanted / width : height;
+                width = wanted;
+            }
+            if (limit > 0 && width > limit)
+            {
+                height = height * limit / width;
+                width = limit;
+            }
+            item.Width = Math.Max(1, (int)MathF.Round(width));
+            item.Height = Math.Max(1, (int)MathF.Round(height));
+            Sink.MinRight = Math.Max(Sink.MinRight, Math.Min(item.Width, Px(48)));
+        }
+
+        /// <summary>Takes the text and the pictures out of a node, with the look each piece is to have.</summary>
+        private void Collect(HtmlNode node, Style style, List<Item> items, ref bool space)
+        {
+            if (node.Tag is null)
+            {
+                if (style.Pre)
+                {
+                    string[] lines = node.Text.Replace("\r", "").Replace("\t", "    ").Split('\n');
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].Length > 0)
+                            AddText(lines[i], style, items);
+                        if (i < lines.Length - 1)
+                            items.Add(new Item { Kind = ItemKind.Break, Style = style });
+                    }
+                    space = false;
+                    return;
+                }
+
+                // Blanks and line breaks in a row count as one blank, and none at the start of a line.
+                var text = new StringBuilder(node.Text.Length);
+                foreach (char c in node.Text)
+                {
+                    if (c is ' ' or '\n' or '\r' or '\t' or '\f')
+                    {
+                        if (!space)
+                            text.Append(' ');
+                        space = true;
+                    }
+                    else
+                    {
+                        text.Append(c);
+                        space = false;
+                    }
+                }
+                if (text.Length > 0)
+                    AddText(text.ToString(), style, items);
+                return;
+            }
+
+            style = WithClasses(node, style);
+            switch (node.Tag)
+            {
+                case "br":
+                    items.Add(new Item { Kind = ItemKind.Break, Style = style });
+                    space = true;
+                    return;
+                case "img":
+                    AddImage(node, style, items, ref space);
+                    return;
+                case "input":
+                    if (string.Equals(node.Attr("type"), "checkbox", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int box = Px(style.Size * 0.9f);
+                        items.Add(new Item { Kind = ItemKind.Check, Style = style, Checked = node.Attr("checked") is not null, Width = box + Px(6), Height = box });
+                        space = true;
+                    }
+                    return;
+                case "strong" or "b":
+                    style = style with { Weight = 700 };
+                    break;
+                case "em" or "i" or "cite" or "var" or "dfn":
+                    style = style with { Italic = true };
+                    break;
+                case "del" or "s" or "strike":
+                    style = style with { Strike = true };
+                    break;
+                case "ins" or "u":
+                    style = style with { Underline = true };
+                    break;
+                case "code" or "kbd" or "samp" or "tt":
+                    style = style.Pre ? style with { Mono = true }
+                        : style with { Mono = true, Size = style.Size * 0.9f, Back = colors.CodeBack };
+                    break;
+                case "mark":
+                    style = style with { Back = colors.MarkBack };
+                    break;
+                case "a":
+                    if (node.Attr("href") is { Length: > 0 } href)
+                        style = style with { Href = href, Color = colors.Link };
+                    break;
+                case "sup":
+                    style = style with { Size = style.Size * 0.75f, Shift = 1 };
+                    break;
+                case "sub":
+                    style = style with { Size = style.Size * 0.75f, Shift = -1 };
+                    break;
+                case "small":
+                    style = style with { Size = style.Size * 0.85f };
+                    break;
+            }
+
+            int before = items.Count;
+            foreach (HtmlNode child in node.Children)
+                Collect(child, style, items, ref space);
+            // The ground of code within a line reaches a little over its first and last letter.
+            if (style.Back != Color.Empty && items.Count > before)
+            {
+                items[before].First = true;
+                items[^1].Last = true;
+            }
+            // A block where only text is expected, as in a code block: it ends the line at least.
+            if (Blocks.Contains(node.Tag) && items.Count > before)
+            {
+                items.Add(new Item { Kind = ItemKind.Break, Style = style });
+                space = true;
+            }
+        }
+
+        /// <summary>Adds text, in pieces by the font it needs: Hangul and Chinese characters have their own.</summary>
+        private void AddText(string text, Style style, List<Item> items)
+        {
+            for (int at = 0; at < text.Length;)
+            {
+                bool cjk = IsCjk(text[at]);
+                int from = at++;
+                // A blank stays with what is before it.
+                while (at < text.Length && (text[at] == ' ' || IsCjk(text[at]) == cjk))
+                    at++;
+                string part = from == 0 && at == text.Length ? text : text[from..at];
+                GdiFont font = view.FontOf(style, cjk, scale);
+                items.Add(new Item { Kind = ItemKind.Text, Text = part, Style = style, Font = font, Sums = view._fonts.Extents(font, part) });
+            }
+        }
+
+        private void AddImage(HtmlNode node, Style style, List<Item> items, ref bool space)
+        {
+            Bitmap? image = view._images.Get(node.Attr("src"), folder);
+            if (image is null)
+            {
+                // No picture (yet): what it is called stands for it.
+                if (node.Attr("alt") is { Length: > 0 } alt)
+                {
+                    AddText(alt, style, items);
+                    space = false;
+                }
+                return;
+            }
+
+            float naturalWidth, naturalHeight;
+            try
+            {
+                (naturalWidth, naturalHeight) = (image.Width, image.Height);
+            }
+            catch (ArgumentException)
+            {
+                return;
+            }
+            (float width, float percent) = Length(node.Attr("width"));
+            (float height, _) = Length(node.Attr("height"));
+            if (width > 0 && height <= 0)
+                height = naturalHeight * width / naturalWidth;
+            else if (height > 0 && width <= 0)
+                width = naturalWidth * height / naturalHeight;
+            else if (width <= 0)
+                (width, height) = (naturalWidth, naturalHeight);
+            items.Add(new Item { Kind = ItemKind.Image, Style = style, Image = image, CssWidth = width, CssHeight = height, Percent = percent });
+            space = false;
+
+            static (float Pixels, float Percent) Length(string? value)
+            {
+                if (value is null)
+                    return (0, 0);
+                value = value.Trim();
+                if (value.EndsWith('%') && float.TryParse(value[..^1], System.Globalization.CultureInfo.InvariantCulture, out float percent))
+                    return (0, Math.Clamp(percent, 1, 100));
+                if (value.EndsWith("px", StringComparison.OrdinalIgnoreCase))
+                    value = value[..^2];
+                return float.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, out float pixels) && pixels > 0 ? (pixels, 0) : (0, 0);
+            }
+        }
+
+        /// <summary>Hangul, Chinese characters and kana: a line may be broken between them, and they need their own font.</summary>
+        private static bool IsCjk(char c) =>
+            c >= 0x1100 && (c <= 0x11FF || (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xA960 && c <= 0xA97F) ||
+                            (c >= 0xAC00 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF));
+    }
+
+    private GdiFont FontOf(Style style, bool cjk, float scale) =>
+        _fonts.Get(style.Mono, cjk, Math.Max(1, (int)MathF.Round(style.Size * scale)), style.Weight, style.Italic, style.Underline, style.Strike);
+
+    // ---------------------------------------------------------------- fonts
+
+    private sealed class GdiFont
+    {
+        public nint Handle;
+        public int Ascent, Descent;
+        public int Height => Ascent + Descent;
+    }
+
+    /// <summary>The fonts of GDI that the text is measured and drawn with.</summary>
+    private sealed class FontCache : IDisposable
+    {
+        private readonly nint _dc = CreateCompatibleDC(0);
+        private readonly Dictionary<(bool, bool, int, int, bool, bool, bool), GdiFont> _fonts = [];
+        private readonly nint _stock;
+
+        public FontCache() => _stock = GetStockObject(13 /* SYSTEM_FONT */);
+
+        public int Count => _fonts.Count;
+
+        public GdiFont Get(bool mono, bool cjk, int pixels, int weight, bool italic, bool underline, bool strike)
+        {
+            var key = (mono, cjk, pixels, weight, italic, underline, strike);
+            if (_fonts.TryGetValue(key, out GdiFont? font))
+                return font;
+
+            string face = cjk ? "Malgun Gothic" : mono ? "Consolas" : "Segoe UI";
+            nint handle = CreateFontW(-pixels, 0, 0, 0, weight, italic ? 1u : 0, underline ? 1u : 0, strike ? 1u : 0,
+                1 /* DEFAULT_CHARSET */, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, face);
+            SelectObject(_dc, handle);
+            int[] metrics = new int[20];
+            GetTextMetricsW(_dc, metrics);
+            font = new GdiFont { Handle = handle, Ascent = metrics[1], Descent = metrics[2] };
+            _fonts[key] = font;
+            return font;
+        }
+
+        /// <summary>The width of the text up to each of its characters: one more entry than characters.</summary>
+        public int[] Extents(GdiFont font, string text)
+        {
+            int[] sums = new int[text.Length + 1];
+            if (text.Length == 0)
+                return sums;
+
+            SelectObject(_dc, font.Handle);
+            const int Most = 4000;
+            int[] part = new int[Math.Min(text.Length, Most)];
+            for (int at = 0; at < text.Length; at += Most)
+            {
+                int count = Math.Min(Most, text.Length - at);
+                string piece = at == 0 && count == text.Length ? text : text.Substring(at, count);
+                if (!GetTextExtentExPointW(_dc, piece, count, 0, 0, part, out _))
+                    Array.Clear(part);
+                for (int i = 0; i < count; i++)
+                    sums[at + i + 1] = sums[at] + part[i];
+            }
+            return sums;
+        }
+
+        /// <summary>Lets go of the fonts. What was laid out with them must not be drawn any more.</summary>
+        public void Clear()
+        {
+            SelectObject(_dc, _stock);
+            foreach (GdiFont font in _fonts.Values)
+                DeleteObject(font.Handle);
+            _fonts.Clear();
+        }
+
+        public void Dispose()
+        {
+            Clear();
+            DeleteDC(_dc);
+        }
+    }
+
+    // ---------------------------------------------------------------- pictures
+
+    /// <summary>
+    /// The pictures of the document that is shown. A picture that the next layout no longer asks for is
+    /// let go of, so that what is held does not grow with the documents that were looked at.
+    /// </summary>
+    private sealed class ImageCache(HtmlView view) : IDisposable
+    {
+        private sealed class Entry
+        {
+            public Bitmap? Image;
+            public bool Pending, Used;
+        }
+
+        private const long MostBytes = 30L * 1024 * 1024;
+        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
+        private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+        private bool _disposed;
+
+        public void BeginPass()
+        {
+            foreach (Entry entry in _entries.Values)
+                entry.Used = false;
+        }
+
+        public void EndPass()
+        {
+            foreach (string key in _entries.Where(pair => !pair.Value.Used && !pair.Value.Pending).Select(pair => pair.Key).ToList())
+            {
+                _entries[key].Image?.Dispose();
+                _entries.Remove(key);
+            }
+        }
+
+        public void Clear()
+        {
+            BeginPass();
+            EndPass();
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            foreach (Entry entry in _entries.Values)
+                entry.Image?.Dispose();
+            _entries.Clear();
+        }
+
+        /// <summary>The picture, or null if there is none, or none yet: one from the web comes later.</summary>
+        public Bitmap? Get(string? source, string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(source))
+                return null;
+            source = source.Trim();
+
+            string key;
+            string? path = null;
+            Uri? web = null;
+            if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                key = source;
+            }
+            else if (Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && uri.Scheme is "http" or "https")
+            {
+                (key, web) = (uri.AbsoluteUri, uri);
+            }
+            else
+            {
+                try
+                {
+                    if (uri is { IsFile: true })
+                    {
+                        path = uri.LocalPath;
+                    }
+                    else
+                    {
+                        if (folder is null || uri is not null)
+                            return null;
+                        string relative = source.Split('?', '#')[0];
+                        path = Path.GetFullPath(Path.Combine(folder, Uri.UnescapeDataString(relative)));
+                    }
+                    if (!File.Exists(path))
+                        return null;
+                    // With the time it was written, so that a changed picture is read again.
+                    key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks;
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException or UriFormatException)
+                {
+                    return null;
+                }
+            }
+
+            if (_entries.TryGetValue(key, out Entry? entry))
+            {
+                entry.Used = true;
+                return entry.Image;
+            }
+
+            entry = new Entry { Used = true };
+            _entries[key] = entry;
+            if (web is not null)
+            {
+                entry.Pending = true;
+                _ = DownloadAsync(web, entry);
+            }
+            else if (path is not null)
+            {
+                try
+                {
+                    if (new FileInfo(path).Length <= MostBytes)
+                        entry.Image = Decode(File.ReadAllBytes(path));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Cannot be read: shown by its name.
+                }
+            }
+            else
+            {
+                int comma = source.IndexOf(',');
+                if (comma > 0 && source[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        entry.Image = Decode(System.Convert.FromBase64String(source[(comma + 1)..]));
+                    }
+                    catch (FormatException)
+                    {
+                        // Not a picture after all.
+                    }
+                }
+            }
+            return entry.Image;
+        }
+
+        private async Task DownloadAsync(Uri address, Entry entry)
+        {
+            byte[]? bytes = null;
+            try
+            {
+                using HttpResponseMessage response = await Http.GetAsync(address, HttpCompletionOption.ResponseHeadersRead);
+                if (response.IsSuccessStatusCode && response.Content.Headers.ContentLength is null or <= MostBytes)
+                {
+                    bytes = await response.Content.ReadAsByteArrayAsync();
+                    if (bytes.Length > MostBytes)
+                        bytes = null;
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+            {
+                // Not reachable: shown by its name.
+            }
+
+            entry.Pending = false;
+            if (_disposed || view.IsDisposed)
+                return;
+            entry.Image = bytes is null ? null : Decode(bytes);
+            // Kept through the layout that follows, which asks for it again if the document still has it.
+            entry.Used = true;
+            if (entry.Image is not null)
+                view.RelayoutSoon();
+        }
+
+        private static Bitmap? Decode(byte[] bytes)
+        {
+            try
+            {
+                using var stream = new MemoryStream(bytes);
+                using Image image = Image.FromStream(stream);
+                if ((long)image.Width * image.Height > 60_000_000)
+                    return null;
+                // A copy that does not need the stream any more.
+                return new Bitmap(image);
+            }
+            catch (Exception ex) when (ex is ArgumentException or ExternalException or OutOfMemoryException)
+            {
+                // Not a picture this program can read (SVG, for one).
+                return null;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Windows
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SIZE
+    {
+        public int Width, Height;
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateCompatibleDC(nint dc);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(nint dc);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint GetStockObject(int index);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint SelectObject(nint dc, nint handle);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(nint handle);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint CreateFontW(int height, int width, int escapement, int orientation, int weight, uint italic,
+        uint underline, uint strikeOut, uint charSet, uint outPrecision, uint clipPrecision, uint quality, uint pitchAndFamily, string face);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool GetTextMetricsW(nint dc, [Out] int[] metrics);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetTextExtentExPointW(nint dc, string text, int count, int maxExtent, nint fit, [Out] int[] widths, out SIZE size);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool ExtTextOutW(nint dc, int x, int y, uint options, nint rect, string text, uint count, nint dx);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetBkMode(nint dc, int mode);
+
+    [DllImport("gdi32.dll")]
+    private static extern uint SetTextColor(nint dc, int color);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(nint window, string? app, string? idList);
+}

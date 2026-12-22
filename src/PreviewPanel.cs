@@ -19,7 +19,11 @@ internal enum PreviewKind
     Html,
 }
 
-/// <summary>Shows Markdown rendered as HTML, and XML and JSON as an indented outline.</summary>
+/// <summary>
+/// Shows Markdown as a formatted document, and XML and JSON as an indented outline: drawn by the program
+/// itself (<see cref="HtmlView"/>). Only an HTML file is shown by a browser (WebView2), which is started
+/// when such a file is previewed and let go of when the preview shows something else.
+/// </summary>
 [DesignerCategory("Code")]
 internal sealed class PreviewPanel : Panel
 {
@@ -29,8 +33,9 @@ internal sealed class PreviewPanel : Panel
     private static readonly MarkdownPipeline Pipeline =
         new MarkdownPipelineBuilder().UseAdvancedExtensions().Build();
 
-    // AllowExternalDrop off: a file dropped on the preview goes to the main form, like anywhere else.
-    private readonly WebView2 _web = new() { Dock = DockStyle.Fill, AllowExternalDrop = false };
+    private readonly HtmlView _view = new() { Dock = DockStyle.Fill };
+    /// <summary>The browser for an HTML file. Null while none is previewed.</summary>
+    private WebView2? _web;
     private readonly Label _message = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Visible = false };
     private Task<bool>? _ready;
     private int _request;
@@ -51,6 +56,11 @@ internal sealed class PreviewPanel : Panel
     /// </summary>
     public void Zoom(int direction)
     {
+        if (_web is null)
+        {
+            _view.Zoom(direction);
+            return;
+        }
         if (_web.CoreWebView2 is null)
             return;
 
@@ -69,6 +79,8 @@ internal sealed class PreviewPanel : Panel
     /// </summary>
     public async Task<bool> FindAsync(string text, bool matchCase, bool backward)
     {
+        if (_web is null)
+            return _view.Visible && _view.Find(text, matchCase, backward);
         if (_web.CoreWebView2 is null || !_web.Visible || text.Length == 0)
             return false;
 
@@ -86,15 +98,28 @@ internal sealed class PreviewPanel : Panel
     /// <summary>Gives the keyboard focus to the preview.</summary>
     public void FocusView()
     {
-        if (_web.Visible)
+        if (_web is { Visible: true })
             _web.Focus();
+        else if (_view.Visible)
+            _view.Focus();
     }
 
     public PreviewPanel()
     {
+        _view.LineScrolled += line => LineScrolled?.Invoke(line);
+        _view.ShortcutPressed += keys => ShortcutPressed?.Invoke(keys) == true;
+        Controls.Add(_view);
+        Controls.Add(_message);
+    }
+
+    /// <summary>Makes the browser. Done when an HTML file is to be shown, and not before.</summary>
+    private WebView2 CreateWeb()
+    {
+        // AllowExternalDrop off: a file dropped on the preview goes to the main form, like anywhere else.
+        var web = new WebView2 { Dock = DockStyle.Fill, AllowExternalDrop = false };
         // Keys pressed inside the web view do not reach the form, except that the control reports
         // those pressed with Ctrl or Alt through KeyDown.
-        _web.KeyDown += (_, e) =>
+        web.KeyDown += (_, e) =>
         {
             Keys key = e.KeyCode;
             if (key is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin)
@@ -112,8 +137,22 @@ internal sealed class PreviewPanel : Panel
             if (ShortcutPressed?.Invoke(key | modifiers) == true)
                 e.Handled = true;
         };
-        Controls.Add(_web);
-        Controls.Add(_message);
+        Controls.Add(web);
+        web.BringToFront();
+        return web;
+    }
+
+    /// <summary>Lets go of the browser, and with it of the process and the memory it runs in.</summary>
+    private void CloseWeb()
+    {
+        if (_web is not { } web)
+            return;
+
+        _web = null;
+        _ready = null;
+        _mappedFolder = null;
+        Controls.Remove(web);
+        web.Dispose();
     }
 
     /// <summary>
@@ -125,8 +164,29 @@ internal sealed class PreviewPanel : Panel
     public async Task ShowAsync(object document, string markdown, string? folder, PreviewKind kind = PreviewKind.Markdown)
     {
         int request = ++_request;
-        _ready ??= InitializeAsync();
-        if (!await _ready || request != _request || IsDisposed)
+        bool reset = !ReferenceEquals(document, _shownDocument);
+        if (kind != PreviewKind.Html)
+        {
+            CloseWeb();
+            _message.Visible = false;
+            _view.Visible = true;
+            string html = kind switch
+            {
+                PreviewKind.Xml => XmlOutline.ToHtml(markdown),
+                PreviewKind.Json => JsonOutline.ToHtml(markdown),
+                _ => RenderMarkdown(markdown),
+            };
+            _shownDocument = document;
+            _view.SetContent(HtmlParser.Parse(html), folder, reset);
+            return;
+        }
+
+        // An HTML file: a page with styles of its own, which only a browser shows as it is meant.
+        _view.Visible = false;
+        _view.Clear();
+        _web ??= CreateWeb();
+        _ready ??= InitializeAsync(_web);
+        if (!await _ready || request != _request || IsDisposed || _web is null)
             return;
 
         CoreWebView2 core = _web.CoreWebView2;
@@ -144,20 +204,8 @@ internal sealed class PreviewPanel : Panel
             }
         }
 
-        var payload = new
-        {
-            html = kind switch
-            {
-                PreviewKind.Xml => XmlOutline.ToHtml(markdown),
-                PreviewKind.Json => JsonOutline.ToHtml(markdown),
-                PreviewKind.Html => markdown,
-                _ => RenderMarkdown(markdown),
-            },
-            // An HTML file is a page of its own: it is shown in a frame, apart from the styles of the preview.
-            page = kind == PreviewKind.Html,
-            dark = Theme.Dark,
-            reset = !ReferenceEquals(document, _shownDocument),
-        };
+        // The file is a page of its own: it is shown in a frame, apart from the styles of the preview.
+        var payload = new { html = markdown, page = true, dark = Theme.Dark, reset };
         _shownDocument = document;
         core.PostWebMessageAsJson(JsonSerializer.Serialize(payload));
     }
@@ -182,19 +230,23 @@ internal sealed class PreviewPanel : Panel
     /// <returns>False if nothing is shown yet, so there was nothing to scroll.</returns>
     public bool ScrollToLine(double line, int lineCount)
     {
-        if (_ready is not { IsCompletedSuccessfully: true, Result: true } || _shownDocument is null || IsDisposed)
+        if (_shownDocument is null || IsDisposed)
+            return false;
+        if (_web is null)
+            return _view.Visible && _view.ScrollToLine(line, lineCount);
+        if (_ready is not { IsCompletedSuccessfully: true, Result: true })
             return false;
         _web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { scroll = line, lines = lineCount }));
         return true;
     }
 
-    private async Task<bool> InitializeAsync()
+    private async Task<bool> InitializeAsync(WebView2 web)
     {
         try
         {
-            await _web.EnsureCoreWebView2Async(await WebEnvironment.GetAsync());
+            await web.EnsureCoreWebView2Async(await WebEnvironment.GetAsync());
 
-            CoreWebView2 core = _web.CoreWebView2;
+            CoreWebView2 core = web.CoreWebView2;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
@@ -248,9 +300,12 @@ internal sealed class PreviewPanel : Panel
             return true;
         }
         catch (Exception ex) when (ex is WebView2RuntimeNotFoundException or COMException or InvalidOperationException
-                                       or IOException or UnauthorizedAccessException)
+                                       or IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
-            _web.Visible = false;
+            // Let go of while it was starting: the preview shows something else by now.
+            if (web.IsDisposed || web != _web)
+                return false;
+            web.Visible = false;
             _message.Text = ex is WebView2RuntimeNotFoundException
                 ? "미리 보기를 사용하려면 Microsoft Edge WebView2 런타임이 필요합니다."
                 : $"미리 보기를 시작할 수 없습니다.\n\n{ex.Message}";
@@ -259,7 +314,7 @@ internal sealed class PreviewPanel : Panel
         }
     }
 
-    private static void OpenExternal(string address)
+    internal static void OpenExternal(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out Uri? uri) || uri.Host == DocumentHost)
             return;
@@ -277,8 +332,8 @@ internal sealed class PreviewPanel : Panel
     }
 
     /// <summary>
-    /// The page that receives rendered HTML as messages. Its content security policy allows no script
-    /// except its own, so scripts and event handlers inside a Markdown file do not run.
+    /// The page that receives the HTML of a file as messages, and shows it in a frame. Its content
+    /// security policy allows no script except its own, so scripts and event handlers of the file do not run.
     /// </summary>
     private static string BuildShell()
     {
@@ -297,72 +352,9 @@ internal sealed class PreviewPanel : Panel
                      overflow-wrap: break-word; }
               body.page { padding: 0; }
               #frame { display: block; width: 100%; border: 0; }
-              h1, h2, h3, h4, h5, h6 { margin: 1.4em 0 0.6em; line-height: 1.25; font-weight: 600; }
-              h1 { font-size: 2em; padding-bottom: 0.3em; border-bottom: 1px solid #d8dee4; }
-              h2 { font-size: 1.5em; padding-bottom: 0.3em; border-bottom: 1px solid #d8dee4; }
-              h3 { font-size: 1.25em; }
-              article > :first-child { margin-top: 0; }
-              p, ul, ol, blockquote, pre, table { margin: 0 0 1em; }
-              a { color: #0969da; text-decoration: none; }
-              a:hover { text-decoration: underline; }
-              code, pre { font-family: Consolas, "Malgun Gothic", monospace; font-size: 0.9em; }
-              code { padding: 0.15em 0.35em; background: #eff1f3; border-radius: 4px; }
-              pre { padding: 12px 16px; overflow: auto; background: #f6f8fa; border-radius: 6px; line-height: 1.45; }
-              pre code { padding: 0; background: none; font-size: 1em; }
-              blockquote { padding: 0 1em; color: #59636e; border-left: 4px solid #d0d7de; }
-              table { border-collapse: collapse; display: block; overflow: auto; }
-              th, td { padding: 6px 13px; border: 1px solid #d0d7de; }
-              th { background: #f6f8fa; font-weight: 600; }
-              hr { height: 1px; margin: 1.5em 0; border: 0; background: #d0d7de; }
-              img { max-width: 100%; }
-              li.task-list-item { list-style: none; }
-              li.task-list-item input { margin: 0 0.4em 0 -1.4em; }
-              .xml { font-family: Consolas, "Malgun Gothic", monospace; font-size: 14px; line-height: 1.5;
-                     white-space: nowrap; }
-              .xml .x-e .x-e, .xml .x-e .x-c, .xml .x-e .x-i
-                { margin-left: 0.5em; padding-left: 1.5em; border-left: 1px dotted #c8d1da; }
-              .x-p { color: #6e7781; }
-              .x-n { color: #116329; font-weight: 600; }
-              .x-a { color: #953800; }
-              .x-v { color: #0a3069; }
-              .x-t { color: #1f2328; }
-              .x-d { color: #6639ba; white-space: pre; }
-              .x-c { color: #8c959f; white-space: pre; }
-              .x-i { color: #8250df; }
-              .j-k { color: #0550ae; font-weight: 600; }
-              .j-s { color: #0a3069; }
-              .j-n { color: #953800; }
-              .j-b { color: #cf222e; }
-              .j-c { color: #8c959f; }
-              .x-err { margin: 0 0 12px; padding: 8px 12px; color: #82071e; background: #ffebe9;
-                       border: 1px solid #ff8182; border-radius: 6px; }
               ::highlight(same) { background-color: rgba(255, 190, 0, 0.4); }
               body.dark ::highlight(same) { background-color: rgba(255, 215, 90, 0.35); }
               body.dark { background: #1e1e1e; color: #d6d9dd; color-scheme: dark; }
-              body.dark h1, body.dark h2 { border-bottom-color: #3d444d; }
-              body.dark a { color: #6cb6ff; }
-              body.dark code { background: #343941; }
-              body.dark pre { background: #2a2e34; }
-              body.dark pre code { background: none; }
-              body.dark blockquote { color: #9aa4af; border-left-color: #3d444d; }
-              body.dark th, body.dark td { border-color: #3d444d; }
-              body.dark th { background: #2a2e34; }
-              body.dark hr { background: #3d444d; }
-              body.dark .xml .x-e .x-e, body.dark .xml .x-e .x-c, body.dark .xml .x-e .x-i { border-left-color: #4a525c; }
-              body.dark .x-p { color: #8b949e; }
-              body.dark .x-n { color: #7ee787; }
-              body.dark .x-a { color: #ffa657; }
-              body.dark .x-v { color: #a5d6ff; }
-              body.dark .x-t { color: #d6d9dd; }
-              body.dark .x-d { color: #d2a8ff; }
-              body.dark .x-c { color: #8b949e; }
-              body.dark .x-i { color: #d2a8ff; }
-              body.dark .j-k { color: #79c0ff; }
-              body.dark .j-s { color: #a5d6ff; }
-              body.dark .j-n { color: #ffa657; }
-              body.dark .j-b { color: #ff7b72; }
-              body.dark .j-c { color: #8b949e; }
-              body.dark .x-err { color: #ffb3b3; background: #4a1f1f; border-color: #8a3a3a; }
             </style>
             </head>
             <body>

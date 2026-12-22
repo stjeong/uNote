@@ -22,7 +22,7 @@
 `.md`, `.markdown` 파일에서 사용할 수 있습니다.
 
 - **Markdown 서식** (`Ctrl+Shift+M`): 편집기 안에서 원본 텍스트에 서식을 입혀 보여 줍니다. 제목, 굵게, 기울임, 취소선, 링크, 인라인 코드, 코드 블록, 인용, 목록, 표를 구분해서 표시합니다. `#`, `**` 같은 기호는 흐리게 남아 있으므로 텍스트는 그대로 Markdown 원본이고, 계속 편집할 수 있습니다.
-- **Markdown 미리 보기** (`Ctrl+Shift+P`): 편집기 오른쪽에 HTML로 렌더링한 결과를 보여 줍니다.
+- **Markdown 미리 보기** (`Ctrl+Shift+P`): 편집기 오른쪽에 서식을 적용한 결과를 보여 줍니다. 브라우저 없이 프로그램이 직접 그립니다.
   - 입력을 잠시 멈추면 자동으로 갱신되고, 스크롤 위치는 유지됩니다.
   - 표, 작업 목록, 각주 등 Markdig 확장 문법을 지원합니다.
   - 문서 폴더 기준의 상대 경로 이미지를 표시합니다.
@@ -73,7 +73,7 @@ NUL 바이트가 있는 등 텍스트로 볼 수 없는 파일은 읽기 전용 
 
 - Windows 10 이상
 - [.NET 9 데스크톱 런타임](https://dotnet.microsoft.com/download/dotnet/9.0)
-- Markdown 미리 보기에는 [Microsoft Edge WebView2 런타임](https://developer.microsoft.com/microsoft-edge/webview2/)이 필요합니다. Windows 11에는 기본으로 들어 있습니다.
+- HTML 파일 미리 보기와 PDF 보기에는 [Microsoft Edge WebView2 런타임](https://developer.microsoft.com/microsoft-edge/webview2/)이 필요합니다. Windows 11에는 기본으로 들어 있습니다. Markdown, XML, JSON 미리 보기에는 필요하지 않습니다.
 
 고해상도 화면에서는 모니터별 DPI(PerMonitorV2)에 맞춰 표시되며, 배율이 다른 모니터로 창을 옮겨도 다시 맞춰집니다.
 
@@ -120,7 +120,9 @@ MSIX는 PC가 신뢰하는 인증서로 서명되어 있어야 설치됩니다.
 | `src/MainForm.cs` | 주 창: 탭, 메뉴, 상태 표시줄, 파일 열기와 저장 |
 | `src/EditorBox.cs` | 텍스트 편집기와 Markdown 서식 적용 |
 | `src/MarkdownStyler.cs` | Markdown 서식 위치 분석 |
-| `src/PreviewPanel.cs` | Markdown 미리 보기(WebView2) |
+| `src/PreviewPanel.cs` | 미리 보기 패널. HTML 파일만 WebView2로 표시 |
+| `src/HtmlView.cs` | Markdown, XML, JSON 미리 보기를 직접 그리는 컨트롤(레이아웃, 선택, 찾기) |
+| `src/HtmlLite.cs` | 미리 보기용 HTML 파서 |
 | `src/TextFile.cs` | 인코딩 판별, 텍스트 파일 읽기와 쓰기 |
 | `src/HexView.cs` | 헥스 덤프와 페이지 이동, PE 탭 |
 | `src/PeFile.cs` | PE 구조 읽기와 해석 |
