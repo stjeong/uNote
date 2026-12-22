@@ -268,11 +268,13 @@ internal sealed class MainForm : Form
         };
         var openFolder = new ToolStripMenuItem("Open containing folder", null, (_, _) => OpenContainingFolder(_tabs.SelectedTab));
         _tabMenu.Items.Add(openFolder);
+        var copyPath = new ToolStripMenuItem("Copy Full Path", null, (_, _) => CopyFullPath(_tabs.SelectedTab));
+        _tabMenu.Items.Add(copyPath);
         var deleteFile = new ToolStripMenuItem("파일 삭제(&D)", null, (_, _) => DeleteFileOf(_tabs.SelectedTab));
         _tabMenu.Opening += (_, _) =>
         {
             FillSiblings(siblings);
-            openFolder.Enabled = deleteFile.Enabled = PathOf(_tabs.SelectedTab) is not null;
+            openFolder.Enabled = copyPath.Enabled = deleteFile.Enabled = PathOf(_tabs.SelectedTab) is not null;
         };
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabMenu.Items.Add(deleteFile);
@@ -1084,6 +1086,22 @@ internal sealed class MainForm : Form
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
         {
             ShowError($"폴더를 열 수 없습니다.\n\n{ex.Message}");
+        }
+    }
+
+    /// <summary>Puts the full path of the tab's file on the clipboard.</summary>
+    private void CopyFullPath(TabPage? tab)
+    {
+        if (PathOf(tab) is not { } path)
+            return;
+
+        try
+        {
+            Clipboard.SetText(path);
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            ShowError("클립보드에 복사할 수 없습니다. 다른 프로그램이 클립보드를 사용 중입니다.");
         }
     }
 
