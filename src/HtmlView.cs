@@ -751,9 +751,54 @@ internal sealed class HtmlView : Control
     {
         Rectangle r = shape.Rect;
         r.Offset(ox, oy);
-        int radius = (int)MathF.Round(6 * _scale);
+        int radius = shape.Radius > 0 ? shape.Radius : (int)MathF.Round(6 * _scale);
+        float stroke = shape.Stroke > 0 ? shape.Stroke : Math.Max(1, _scale);
         switch (shape.Kind)
         {
+            case ShapeKind.Frame:
+                g.SmoothingMode = SmoothingMode.None;
+                using (var brush = new SolidBrush(shape.Color))
+                using (var pen = new Pen(shape.Color2, MathF.Max(1, MathF.Round(stroke))))
+                {
+                    g.FillRectangle(brush, r);
+                    g.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+                }
+                break;
+            case ShapeKind.Ellipse:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var brush = new SolidBrush(shape.Color))
+                using (var pen = new Pen(shape.Color2, stroke))
+                {
+                    g.FillEllipse(brush, r.X, r.Y, r.Width - 1, r.Height - 1);
+                    g.DrawEllipse(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+                }
+                break;
+            case ShapeKind.Polygon when shape.Points is { Length: >= 3 } corners:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var brush = new SolidBrush(shape.Color))
+                using (var pen = new Pen(shape.Color2, stroke))
+                {
+                    PointF[] placed = Array.ConvertAll(corners, p => new PointF(r.X + p.X, r.Y + p.Y));
+                    g.FillPolygon(brush, placed);
+                    g.DrawPolygon(pen, placed);
+                }
+                break;
+            case ShapeKind.Line when shape.Points is { Length: >= 2 } way:
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var pen = new Pen(shape.Color, stroke))
+                {
+                    PointF[] placed = Array.ConvertAll(way, p => new PointF(r.X + p.X, r.Y + p.Y));
+                    PointF end = DrawEnd(g, shape, shape.EndMark, placed[^1], placed[^2], stroke);
+                    PointF start = DrawEnd(g, shape, shape.StartMark, placed[0], placed[1], stroke);
+                    (placed[0], placed[^1]) = (start, end);
+                    if (shape.Dashed)
+                        pen.DashPattern = [2.5f, 2.5f];
+                    if (placed.Length == 2)
+                        g.DrawLine(pen, placed[0], placed[1]);
+                    else
+                        g.DrawCurve(pen, placed, 0.45f);
+                }
+                break;
             case ShapeKind.Fill:
                 g.SmoothingMode = SmoothingMode.None;
                 using (var brush = new SolidBrush(shape.Color))
@@ -767,7 +812,7 @@ internal sealed class HtmlView : Control
                     g.FillPath(brush, path);
                     if (shape.Kind == ShapeKind.RoundFrame)
                     {
-                        using var pen = new Pen(shape.Color2, Math.Max(1, _scale));
+                        using var pen = new Pen(shape.Color2, stroke);
                         g.DrawPath(pen, path);
                     }
                 }
@@ -831,6 +876,44 @@ internal sealed class HtmlView : Control
         }
     }
 
+    /// <summary>Draws what is at the end of a line, and returns where the line itself is to end.</summary>
+    private static PointF DrawEnd(Graphics g, Shape shape, FlowEnd mark, PointF tip, PointF from, float stroke)
+    {
+        float dx = tip.X - from.X, dy = tip.Y - from.Y;
+        float length = MathF.Sqrt(dx * dx + dy * dy);
+        if (mark == FlowEnd.None || length < 0.01f)
+            return tip;
+        dx /= length;
+        dy /= length;
+        float head = shape.Head;
+        using var brush = new SolidBrush(shape.Color);
+        switch (mark)
+        {
+            case FlowEnd.Arrow:
+            {
+                float bx = tip.X - dx * head, by = tip.Y - dy * head, half = head * 0.42f;
+                g.FillPolygon(brush, [tip, new PointF(bx - dy * half, by + dx * half), new PointF(bx + dy * half, by - dx * half)]);
+                float back = Math.Min(head * 0.85f, length * 0.9f);
+                return new PointF(tip.X - dx * back, tip.Y - dy * back);
+            }
+            case FlowEnd.Circle:
+            {
+                float radius = head * 0.42f;
+                g.FillEllipse(brush, tip.X - dx * radius - radius, tip.Y - dy * radius - radius, 2 * radius, 2 * radius);
+                float back = Math.Min(2 * radius, length * 0.9f);
+                return new PointF(tip.X - dx * back, tip.Y - dy * back);
+            }
+            default:
+            {
+                float cx = tip.X - dx * head * 0.5f, cy = tip.Y - dy * head * 0.5f, arm = head * 0.4f;
+                using var pen = new Pen(shape.Color, stroke * 1.3f);
+                g.DrawLine(pen, cx - (dx - dy) * arm, cy - (dy + dx) * arm, cx + (dx - dy) * arm, cy + (dy + dx) * arm);
+                g.DrawLine(pen, cx - (dx + dy) * arm, cy - (dy - dx) * arm, cx + (dx + dy) * arm, cy + (dy - dx) * arm);
+                return tip;
+            }
+        }
+    }
+
     private static GraphicsPath Rounded(Rectangle r, int radius)
     {
         var path = new GraphicsPath();
@@ -864,7 +947,7 @@ internal sealed class HtmlView : Control
         public int Height => Font.Height;
     }
 
-    private enum ShapeKind { Fill, Round, RoundFrame, Dotted, Image, Disc, Circle, Square, Check, Checked }
+    private enum ShapeKind { Fill, Round, RoundFrame, Dotted, Image, Disc, Circle, Square, Check, Checked, Frame, Ellipse, Polygon, Line }
 
     private sealed class Shape
     {
@@ -873,6 +956,18 @@ internal sealed class HtmlView : Control
         public Color Color, Color2;
         public Image? Image;
         public string? Href;
+
+        // For the shapes of a diagram.
+        /// <summary>The corners of a polygon or the way of a line, counted from the corner of the rectangle.</summary>
+        public PointF[]? Points;
+        /// <summary>How thick the line is. 0: as thick as the lines of the document.</summary>
+        public float Stroke;
+        /// <summary>How round the corners are. 0: as round as the boxes of the document.</summary>
+        public int Radius;
+        public bool Dashed;
+        /// <summary>What is at the ends of a line, and how large.</summary>
+        public FlowEnd StartMark, EndMark;
+        public float Head;
     }
 
     /// <summary>What a layout puts out. One is filled for the view, others only to measure a table cell.</summary>
@@ -925,6 +1020,15 @@ internal sealed class HtmlView : Control
         public readonly Color ErrorText = dark ? Rgb(0xffb3b3) : Rgb(0x82071e);
         public readonly Color ErrorBack = dark ? Rgb(0x4a1f1f) : Rgb(0xffebe9);
         public readonly Color ErrorBorder = dark ? Rgb(0x8a3a3a) : Rgb(0xff8182);
+
+        // Of a diagram.
+        public readonly Color NodeBack = dark ? Rgb(0x2b3142) : Rgb(0xececff);
+        public readonly Color NodeBorder = dark ? Rgb(0x8a93c9) : Rgb(0x9370db);
+        public readonly Color Edge = dark ? Rgb(0xaab2bd) : Rgb(0x444b55);
+        public readonly Color EdgeTextBack = dark ? Rgb(0x3a3f47) : Rgb(0xe8eaed);
+        /// <summary>Lets through what is behind it, so that a subgraph inside another one is a shade stronger.</summary>
+        public readonly Color GroupBack = dark ? Color.FromArgb(20, 255, 255, 255) : Color.FromArgb(14, 40, 70, 120);
+        public readonly Color GroupBorder = dark ? Rgb(0x5a636e) : Rgb(0xaab4c0);
 
         /// <summary>The color of a class of the XML and JSON outlines, and whether it is bold.</summary>
         public (Color Color, bool Bold)? OfClass(string name) => name switch
@@ -1094,7 +1198,15 @@ internal sealed class HtmlView : Control
             align = AlignOf(node, align);
             style = WithClasses(node, style);
             int em = Px(style.Size);
-            switch (node.Tag)
+            string? tag = node.Tag;
+            if (tag is "div" or "pre" && DiagramSource(node) is { } source)
+            {
+                if (Diagram(node, source, x, width, style))
+                    return;
+                // A diagram this view cannot draw is shown as its text.
+                tag = "pre";
+            }
+            switch (tag)
             {
                 case "p":
                     Start(0);
@@ -1173,6 +1285,243 @@ internal sealed class HtmlView : Control
                     Box(node, x, width, style, align);
                     break;
             }
+        }
+
+        // ------------------------------------------------------------ diagrams
+
+        /// <summary>The text of a Mermaid diagram, if that is what the element holds.</summary>
+        private static string? DiagramSource(HtmlNode node)
+        {
+            HtmlNode holder = node;
+            if (!node.HasClass("mermaid"))
+            {
+                if (node.Tag != "pre")
+                    return null;
+                HtmlNode? code = node.Children.Find(child => child.Tag == "code");
+                if (code is null || !(code.HasClass("language-mermaid") || code.HasClass("mermaid")))
+                    return null;
+                holder = code;
+            }
+            var text = new StringBuilder();
+            Gather(holder);
+            return text.ToString();
+
+            void Gather(HtmlNode parent)
+            {
+                foreach (HtmlNode child in parent.Children)
+                {
+                    if (child.Tag is null)
+                        text.Append(child.Text);
+                    else if (child.Tag == "br")
+                        text.Append("<br/>");
+                    else
+                        Gather(child);
+                }
+            }
+        }
+
+        /// <summary>A text of a diagram, measured: lines one under the other, each in the middle.</summary>
+        private sealed class Label
+        {
+            public readonly List<List<(string Text, GdiFont Font, int Width)>> Lines = [];
+            public readonly List<int> Widths = [];
+            public int LineHeight, Width;
+            public int Height => Lines.Count * LineHeight;
+        }
+
+        private Label? MakeLabel(string text, Style style, float s)
+        {
+            string[] lines = Mermaid.Lines(text);
+            if (lines.Length == 0)
+                return null;
+            var label = new Label { LineHeight = (int)MathF.Round(style.Size * 1.45f * s) };
+            foreach (string line in lines)
+            {
+                var runs = new List<(string, GdiFont, int)>();
+                int width = 0;
+                for (int at = 0; at < line.Length;)
+                {
+                    bool cjk = IsCjk(line[at]);
+                    int from = at++;
+                    while (at < line.Length && (line[at] == ' ' || IsCjk(line[at]) == cjk))
+                        at++;
+                    string part = line[from..at];
+                    GdiFont font = view.FontOf(style, cjk, s);
+                    int partWidth = view._fonts.Extents(font, part)[^1];
+                    runs.Add((part, font, partWidth));
+                    width += partWidth;
+                }
+                label.Lines.Add(runs);
+                label.Widths.Add(width);
+                label.Width = Math.Max(label.Width, width);
+            }
+            return label;
+        }
+
+        private void PutLabel(Label label, float centerX, float top, Color color)
+        {
+            for (int i = 0; i < label.Lines.Count; i++)
+            {
+                int ascent = 0, descent = 0;
+                foreach ((_, GdiFont font, _) in label.Lines[i])
+                {
+                    ascent = Math.Max(ascent, font.Ascent);
+                    descent = Math.Max(descent, font.Descent);
+                }
+                int x = (int)MathF.Round(centerX - label.Widths[i] / 2f);
+                int baseline = (int)MathF.Round(top) + i * label.LineHeight + (label.LineHeight - ascent - descent) / 2 + ascent;
+                foreach ((string text, GdiFont font, int width) in label.Lines[i])
+                {
+                    Sink.Frags.Add(new Frag
+                    {
+                        X = x, Y = baseline - font.Ascent, Width = width, Text = text, Font = font, Color = color,
+                        FlatStart = Sink.Flat.Length,
+                    });
+                    Sink.Flat.Append(text);
+                    x += width;
+                }
+                Sink.EndLine();
+            }
+        }
+
+        /// <summary>Draws the flowchart that the text describes. False if it is not one.</summary>
+        private bool Diagram(HtmlNode node, string source, int x, int width, Style style)
+        {
+            FlowChart? chart = Mermaid.Parse(source);
+            if (chart is null)
+                return false;
+
+            Style look = style with
+            {
+                Size = 14f, Weight = 400, Italic = false, Mono = false, Underline = false, Strike = false,
+                Color = colors.Text, Back = Color.Empty, Href = null, Shift = 0,
+            };
+            bool free = width >= Huge / 2;
+            float s = scale;
+            for (int pass = 0; ; pass++)
+            {
+                foreach (FlowNode one in chart.Nodes)
+                {
+                    Label? label = MakeLabel(one.IsGroup || one.Text.Length > 0 ? one.Text : one.Id, look, s);
+                    one.Label = label;
+                    (one.LabelWidth, one.LabelHeight) = (label?.Width ?? 0, label?.Height ?? 0);
+                }
+                foreach (FlowEdge edge in chart.Edges)
+                {
+                    Label? label = edge.Text.Length > 0 ? MakeLabel(edge.Text, look, s) : null;
+                    edge.Label = label;
+                    (edge.LabelWidth, edge.LabelHeight) = (label?.Width ?? 0, label?.Height ?? 0);
+                }
+                FlowLayout.Run(chart, s);
+                // Too wide for the page: once more, smaller, but not so small that it cannot be read.
+                if (free || chart.Width <= width || pass == 2 || s <= scale * 0.6f)
+                    break;
+                s = Math.Max(scale * 0.6f, s * width / chart.Width * 0.97f);
+                chart = Mermaid.Parse(source)!;
+            }
+
+            Start(0);
+            Anchor(node);
+            int chartWidth = (int)MathF.Ceiling(chart.Width), chartHeight = (int)MathF.Ceiling(chart.Height);
+            int left = x + (free || chartWidth >= width ? 0 : (width - chartWidth) / 2), top = _y;
+            float stroke = Math.Max(1, 1.2f * s);
+
+            Rectangle BoxOf(FlowNode one) => Rectangle.FromLTRB(
+                left + (int)MathF.Round(one.X), top + (int)MathF.Round(one.Y),
+                left + (int)MathF.Round(one.X + one.Width), top + (int)MathF.Round(one.Y + one.Height));
+
+            // The subgraphs first, each before what is inside it; then the links, and the nodes over their ends.
+            foreach (FlowNode group in chart.Nodes)
+            {
+                if (!group.IsGroup)
+                    continue;
+                Shape frame = Add(ShapeKind.Frame, BoxOf(group), colors.GroupBack, colors.GroupBorder);
+                frame.Stroke = Math.Max(1, s);
+                if (group.Label is Label title)
+                    PutLabel(title, left + group.X + group.Width / 2, top + group.Y + 8 * s, colors.Text);
+            }
+
+            foreach (FlowEdge edge in chart.Edges)
+            {
+                if (edge.Line == FlowLine.Invisible || edge.Points.Count < 2)
+                    continue;
+                bool thick = edge.Line == FlowLine.Thick;
+                float head = (thick ? 12 : 9) * s;
+                float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
+                foreach (PointF point in edge.Points)
+                {
+                    (minX, minY) = (Math.Min(minX, point.X), Math.Min(minY, point.Y));
+                    (maxX, maxY) = (Math.Max(maxX, point.X), Math.Max(maxY, point.Y));
+                }
+                int room = (int)MathF.Ceiling(head + 2 * stroke) + 1;
+                var bounds = Rectangle.FromLTRB(left + (int)MathF.Floor(minX) - room, top + (int)MathF.Floor(minY) - room,
+                    left + (int)MathF.Ceiling(maxX) + room, top + (int)MathF.Ceiling(maxY) + room);
+                Shape line = Add(ShapeKind.Line, bounds, colors.Edge);
+                line.Points = [.. edge.Points.Select(point => new PointF(left + point.X - bounds.X, top + point.Y - bounds.Y))];
+                line.Stroke = thick ? 2.6f * stroke : stroke;
+                line.Dashed = edge.Line == FlowLine.Dotted;
+                (line.StartMark, line.EndMark, line.Head) = (edge.Start, edge.End, head);
+            }
+            foreach (FlowEdge edge in chart.Edges)
+            {
+                if (edge.Label is not Label label || edge.Line == FlowLine.Invisible)
+                    continue;
+                float labelLeft = left + edge.LabelCenter.X - label.Width / 2f, labelTop = top + edge.LabelCenter.Y - label.Height / 2f;
+                int padX = (int)MathF.Round(4 * s), padY = (int)MathF.Round(1 * s);
+                Add(ShapeKind.Fill, new Rectangle((int)MathF.Round(labelLeft) - padX, (int)MathF.Round(labelTop) - padY,
+                    label.Width + 2 * padX, label.Height + 2 * padY), colors.EdgeTextBack);
+                PutLabel(label, left + edge.LabelCenter.X, labelTop, colors.Text);
+            }
+
+            foreach (FlowNode one in chart.Nodes)
+            {
+                if (one.IsGroup)
+                    continue;
+                Rectangle box = BoxOf(one);
+                Shape shape;
+                switch (one.Shape)
+                {
+                    case FlowShape.Round or FlowShape.Stadium:
+                        shape = Add(ShapeKind.RoundFrame, box, colors.NodeBack, colors.NodeBorder);
+                        shape.Radius = one.Shape == FlowShape.Stadium ? Math.Max(1, box.Height / 2) : Math.Max(1, (int)MathF.Round(6 * s));
+                        break;
+                    case FlowShape.Circle:
+                        shape = Add(ShapeKind.Ellipse, box, colors.NodeBack, colors.NodeBorder);
+                        break;
+                    case FlowShape.Diamond:
+                        shape = Add(ShapeKind.Polygon, box, colors.NodeBack, colors.NodeBorder);
+                        shape.Points =
+                        [
+                            new PointF(box.Width / 2f, 0), new PointF(box.Width - 1, box.Height / 2f),
+                            new PointF(box.Width / 2f, box.Height - 1), new PointF(0, box.Height / 2f),
+                        ];
+                        break;
+                    case FlowShape.Hexagon:
+                    {
+                        float slope = box.Height / 4f;
+                        shape = Add(ShapeKind.Polygon, box, colors.NodeBack, colors.NodeBorder);
+                        shape.Points =
+                        [
+                            new PointF(slope, 0), new PointF(box.Width - 1 - slope, 0), new PointF(box.Width - 1, box.Height / 2f),
+                            new PointF(box.Width - 1 - slope, box.Height - 1), new PointF(slope, box.Height - 1), new PointF(0, box.Height / 2f),
+                        ];
+                        break;
+                    }
+                    default:
+                        shape = Add(ShapeKind.Frame, box, colors.NodeBack, colors.NodeBorder);
+                        break;
+                }
+                shape.Stroke = stroke;
+                if (one.Label is Label label)
+                    PutLabel(label, left + one.X + one.Width / 2, top + one.Y + (one.Height - label.Height) / 2, colors.Text);
+            }
+
+            _y = top + chartHeight;
+            _collapsing = false;
+            Sink.MaxRight = Math.Max(Sink.MaxRight, left + chartWidth);
+            Sink.MinRight = Math.Max(Sink.MinRight, x + (free ? chartWidth : Math.Min(chartWidth, Px(160))));
+            End(Px(style.Size));
+            return true;
         }
 
         /// <summary>A block without a look of its own, and the blocks of the XML and JSON outlines.</summary>
