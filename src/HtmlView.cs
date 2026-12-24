@@ -49,6 +49,11 @@ internal sealed class HtmlView : Control
     private bool _selecting;
     private string? _pressedLink;
 
+    /// <summary>What a click on the summary of a details element links to, followed by the number of the element.</summary>
+    private const string DetailsLink = "\0details:";
+    /// <summary>The details elements, by their place in the document, that the user opened or closed.</summary>
+    private readonly HashSet<int> _toggledDetails = [];
+
     /// <summary>The user scrolled: the text line now at the top edge.</summary>
     public event Action<double>? LineScrolled;
 
@@ -105,6 +110,7 @@ internal sealed class HtmlView : Control
         {
             _anchor = _caret = -1;
             _marks = [];
+            _toggledDetails.Clear();
         }
         Relayout(keepPlace: !reset);
         if (reset)
@@ -127,6 +133,7 @@ internal sealed class HtmlView : Control
         _contentWidth = _contentHeight = 0;
         _anchor = _caret = -1;
         _marks = [];
+        _toggledDetails.Clear();
         _images.Clear();
         _fonts.Clear();
         UpdateBars();
@@ -619,6 +626,18 @@ internal sealed class HtmlView : Control
 
     private void Open(string link)
     {
+        if (link.StartsWith(DetailsLink, StringComparison.Ordinal))
+        {
+            // Shows or hides what is under the summary; the summary stays where it is.
+            int index = int.Parse(link[DetailsLink.Length..]);
+            if (!_toggledDetails.Remove(index))
+                _toggledDetails.Add(index);
+            int top = ScrollTop;
+            Relayout(keepPlace: false);
+            ScrollTop = top;
+            RaiseScrolled();
+            return;
+        }
         if (link.StartsWith('#'))
         {
             string id = Uri.UnescapeDataString(link[1..]);
@@ -1066,6 +1085,8 @@ internal sealed class HtmlView : Control
         // Where the next block goes, and the margins between blocks: of two that meet, the larger one counts.
         private int _y, _margin, _applied;
         private bool _collapsing;
+        private HtmlNode? _root;
+        private Dictionary<HtmlNode, int>? _details;
 
         private static readonly HashSet<string> Blocks =
         [
@@ -1079,6 +1100,7 @@ internal sealed class HtmlView : Control
         /// <summary>Returns the height of the document.</summary>
         public int Run(HtmlNode root, int x, int width)
         {
+            _root = root;
             _y = Px(16);
             _applied = Huge;
             _collapsing = true;
@@ -1170,10 +1192,13 @@ internal sealed class HtmlView : Control
         }
 
         /// <summary>The blocks inside the element one under the other; what is between them as lines of text.</summary>
-        private void Children(HtmlNode parent, int x, int width, Style style, int align)
+        private void Children(HtmlNode parent, int x, int width, Style style, int align) =>
+            Children(parent.Children, x, width, style, align);
+
+        private void Children(List<HtmlNode> nodes, int x, int width, Style style, int align)
         {
             List<HtmlNode>? inline = null;
-            foreach (HtmlNode child in parent.Children)
+            foreach (HtmlNode child in nodes)
             {
                 if (child.Tag is not null && Blocks.Contains(child.Tag))
                 {
@@ -1281,10 +1306,82 @@ internal sealed class HtmlView : Control
                     Table(node, x, width, style);
                     break;
 
+                case "details":
+                    Details(node, x, width, style, align);
+                    break;
+
                 default:
                     Box(node, x, width, style, align);
                     break;
             }
+        }
+
+        /// <summary>The number of the details element: its place among those of the document.</summary>
+        private int DetailsIndex(HtmlNode node)
+        {
+            if (_details is null)
+            {
+                _details = [];
+                if (_root is not null)
+                    Number(_root);
+            }
+            return _details.TryGetValue(node, out int index) ? index : -1;
+
+            void Number(HtmlNode parent)
+            {
+                foreach (HtmlNode child in parent.Children)
+                {
+                    if (child.Tag == "details")
+                        _details[child] = _details.Count;
+                    if (child.Tag is not null)
+                        Number(child);
+                }
+            }
+        }
+
+        /// <summary>
+        /// A summary with a mark in front of it, and under it the rest, if it is open: a click on the
+        /// summary opens and closes it.
+        /// </summary>
+        private void Details(HtmlNode node, int x, int width, Style style, int align)
+        {
+            int index = DetailsIndex(node);
+            bool open = (node.Attr("open") is not null) != view._toggledDetails.Contains(index);
+            string link = DetailsLink + index;
+            HtmlNode? summary = node.Children.Find(child => child.Tag == "summary");
+            int em = Px(style.Size), indent = Px(style.Size * 1.2f);
+
+            Start(0);
+            Anchor(node);
+            int top = _y, firstFrag = Sink.Frags.Count;
+            Style head = style with { Weight = 600, Href = link };
+            if (summary is not null)
+                Children(summary, x + indent, width - indent, head, align);
+            else
+                Children([new HtmlNode { Text = "Details" }], x + indent, width - indent, head, align);
+            if (_y == top)
+                _y += Px(style.Size * style.LineHeight);
+            _collapsing = false;
+
+            // The mark: points to the right when closed, down when open.
+            int size = Math.Max(5, Px(style.Size * 0.6f));
+            int markTop = Sink.Frags.Count > firstFrag
+                ? Sink.Frags[firstFrag].Y + (Sink.Frags[firstFrag].Height - size) / 2
+                : top + (Px(style.Size * style.LineHeight) - size) / 2;
+            if (width < Huge / 2)
+                Add(ShapeKind.Fill, new Rectangle(x, top, width, _y - top), Color.Transparent).Href = link;
+            Shape mark = Add(ShapeKind.Polygon, new Rectangle(x + Px(2), markTop, size, size), colors.Quote, colors.Quote);
+            mark.Href = link;
+            mark.Points = open
+                ? [new PointF(0, size * 0.15f), new PointF(size, size * 0.15f), new PointF(size / 2f, size * 0.9f)]
+                : [new PointF(size * 0.15f, 0), new PointF(size * 0.9f, size / 2f), new PointF(size * 0.15f, size)];
+
+            if (open)
+            {
+                End(Px(style.Size * 0.5f));
+                Children(node.Children.FindAll(child => child != summary), x, width, style, align);
+            }
+            End(em);
         }
 
         // ------------------------------------------------------------ diagrams
