@@ -11,7 +11,7 @@
     <RollForward>Major</RollForward>
     <RootNamespace>uNote</RootNamespace>
     <AssemblyName>uNote</AssemblyName>
-    <Version>1.0.78</Version>
+    <Version>1.0.79</Version>
     <ApplicationIcon>uNote.ico</ApplicationIcon>
   </PropertyGroup>
 
@@ -24,6 +24,7 @@
     <PackageReference Include="Markdig" Version="1.6.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.23" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="TinyWebView" Version="1.0.8" />
   </ItemGroup>
 
   <!-- The interfaces for extensions: see src/Extensions.cs. -->

@@ -103,7 +103,8 @@ public sealed class MyExtension : IExtension
 
 - Windows 10 이상
 - [.NET 9 데스크톱 런타임](https://dotnet.microsoft.com/download/dotnet/9.0)
-- HTML 파일 미리 보기와 PDF 보기에는 [Microsoft Edge WebView2 런타임](https://developer.microsoft.com/microsoft-edge/webview2/)이 필요합니다. Windows 11에는 기본으로 들어 있습니다. Markdown, XML, JSON 미리 보기에는 필요하지 않습니다.
+- PDF 보기에는 [Microsoft Edge WebView2 런타임](https://developer.microsoft.com/microsoft-edge/webview2/)이 필요합니다. Windows 11에는 기본으로 들어 있습니다. 미리 보기에는 필요하지 않습니다.
+- HTML 파일 미리 보기는 브라우저 엔진 없이 HTML을 그리는 [TinyWebView](https://github.com/stjeong/TinyWebView)(`TinyWebView.exe`, 프로그램과 함께 배포)가 보여 줍니다. 스크립트, `<style>`과 외부 스타일시트는 적용되지 않고, 편집기와 함께 스크롤되지 않습니다.
 
 고해상도 화면에서는 모니터별 DPI(PerMonitorV2)에 맞춰 표시되며, 배율이 다른 모니터로 창을 옮겨도 다시 맞춰집니다.
 
@@ -150,7 +151,7 @@ MSIX는 PC가 신뢰하는 인증서로 서명되어 있어야 설치됩니다.
 | `src/MainForm.cs` | 주 창: 탭, 메뉴, 상태 표시줄, 파일 열기와 저장 |
 | `src/EditorBox.cs` | 텍스트 편집기와 Markdown 서식 적용 |
 | `src/MarkdownStyler.cs` | Markdown 서식 위치 분석 |
-| `src/PreviewPanel.cs` | 미리 보기 패널. HTML 파일만 WebView2로 표시 |
+| `src/PreviewPanel.cs` | 미리 보기 패널. HTML 파일은 TinyWebView로 표시 |
 | `src/HtmlView.cs` | Markdown, XML, JSON 미리 보기를 직접 그리는 컨트롤(레이아웃, 선택, 찾기) |
 | `src/HtmlLite.cs` | 미리 보기용 HTML 파서 |
 | `src/Mermaid.cs` | Mermaid flowchart 파서와 배치(노드 위치, 연결선 경로) |
@@ -166,4 +167,4 @@ MSIX는 PC가 신뢰하는 인증서로 서명되어 있어야 설치됩니다.
 | `package/` | MSIX 매니페스트와 로고, 릴리스 파일을 만드는 스크립트 |
 | `.github/workflows/release.yml` | 릴리스 워크플로 |
 
-사용한 라이브러리: [Markdig](https://github.com/xoofx/markdig), [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2)
+사용한 라이브러리: [Markdig](https://github.com/xoofx/markdig), [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2), [TinyWebView](https://www.nuget.org/packages/TinyWebView)
