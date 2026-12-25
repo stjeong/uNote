@@ -9,6 +9,14 @@ public interface IExtension
 {
     /// <summary>Called once after the extension is loaded. Commands are added here.</summary>
     void Initialize(IExtensionHost host);
+
+    /// <summary>
+    /// The files that the commands of the extension are for, by the extension of their name: "*" for every
+    /// file, "txt" for files named "*.txt", or several such as "txt;md". While another file is edited, or
+    /// a text that has no file yet, the menu of the extension is disabled and its keys do nothing.
+    /// An extension that does not say is for every file.
+    /// </summary>
+    string FileExtensions => "*";
 }
 
 /// <summary>What uNote offers to an extension.</summary>

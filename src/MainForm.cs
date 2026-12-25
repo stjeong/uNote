@@ -453,12 +453,22 @@ internal sealed class MainForm : Form
         // One menu for every extension, named after it, with the commands of that extension.
         foreach (IGrouping<string, ExtensionCommand> extension in Extensions.Commands.GroupBy(command => command.Extension))
         {
-            var group = new ToolStripMenuItem(extension.Key.Replace("&", "&&"));
+            // Disabled while the file of the tab is not one the extension is for.
+            string? path = Current?.FilePath;
+            bool open = Current is not null;
+            var group = new ToolStripMenuItem(extension.Key.Replace("&", "&&"))
+            {
+                Enabled = open && extension.Any(command => command.AppliesTo(path)),
+            };
             // In the order of their keys, so that a key is found by looking down the list. Commands
             // without keys follow, in the order the extension added them.
             foreach (ExtensionCommand command in extension.OrderBy(command => command.KeyText.Length == 0)
                          .ThenBy(command => command.KeyText, StringComparer.OrdinalIgnoreCase))
-                group.DropDownItems.Add(Item(command.Name.Replace("&", "&&"), command.KeyText, () => RunExtension(command)));
+            {
+                ToolStripMenuItem item = Item(command.Name.Replace("&", "&&"), command.KeyText, () => RunExtension(command));
+                item.Enabled = open && command.AppliesTo(path);
+                group.DropDownItems.Add(item);
+            }
             menu.DropDownItems.Add(group);
         }
         if (Extensions.Commands.Count == 0)
@@ -501,7 +511,10 @@ internal sealed class MainForm : Form
     /// </summary>
     internal bool RunExtensionKey(Keys keys)
     {
-        if (Extensions.Commands.Count == 0 || Current is null)
+        // Only the commands for the file of the tab: the keys of the others stay what they are without them.
+        List<ExtensionCommand> commands = Current is { } current
+            ? Extensions.Commands.Where(command => command.AppliesTo(current.FilePath)).ToList() : [];
+        if (commands.Count == 0)
         {
             _chord = Keys.None;
             return false;
@@ -523,19 +536,19 @@ internal sealed class MainForm : Form
                 return false;
             }
 
-            if (Extensions.Commands.FirstOrDefault(command => command.First == first && command.IsSecond(keys)) is { } second)
+            if (commands.FirstOrDefault(command => command.First == first && command.IsSecond(keys)) is { } second)
                 RunExtension(second);
             else
                 _messageLabel.Text = $"({ExtensionKeys.Format(first)}, {ExtensionKeys.Format(keys)}) 키 조합은 명령이 아닙니다.";
             return true;
         }
 
-        if (Extensions.Commands.FirstOrDefault(command => command.First == keys && command.Second == Keys.None) is { } single)
+        if (commands.FirstOrDefault(command => command.First == keys && command.Second == Keys.None) is { } single)
         {
             RunExtension(single);
             return true;
         }
-        if (Extensions.Commands.Any(command => command.First == keys && command.Second != Keys.None))
+        if (commands.Any(command => command.First == keys && command.Second != Keys.None))
         {
             _chord = keys;
             _messageLabel.Text = $"({ExtensionKeys.Format(keys)}) 키를 눌렀습니다. 명령의 두 번째 키를 기다리는 중...";
@@ -549,6 +562,12 @@ internal sealed class MainForm : Form
         if (Current is not { } page)
         {
             _messageLabel.Text = "확장 명령은 텍스트를 편집하는 탭에서 쓸 수 있습니다.";
+            return;
+        }
+
+        if (!command.AppliesTo(page.FilePath))
+        {
+            _messageLabel.Text = $"이 확장 명령은 {string.Join(", ", command.FileTypes!.Select(type => "*." + type))} 파일에서 쓸 수 있습니다.";
             return;
         }
 

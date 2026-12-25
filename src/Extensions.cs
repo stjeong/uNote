@@ -7,8 +7,15 @@ namespace uNote;
 /// <summary>A command of an extension, with the keys that run it.</summary>
 /// <param name="First">The key that runs the command, or the first of two keys. None: the command has no keys.</param>
 /// <param name="Second">The second key, or None if one key runs the command.</param>
-internal sealed record ExtensionCommand(string Extension, string Name, Keys First, Keys Second, Action<IEditor> Execute)
+/// <param name="FileTypes">The extensions of the file names the command is for, without the dot. Null: every file.</param>
+internal sealed record ExtensionCommand(string Extension, string Name, Keys First, Keys Second, Action<IEditor> Execute,
+    IReadOnlyList<string>? FileTypes)
 {
+    /// <summary>Whether the command is for the file. A text without a file is only for commands for every file.</summary>
+    public bool AppliesTo(string? path) =>
+        FileTypes is null ||
+        (path is not null && FileTypes.Contains(Path.GetExtension(path).TrimStart('.'), StringComparer.OrdinalIgnoreCase));
+
     /// <summary>The keys as shown in the menu, such as "Ctrl+M, 3". Empty for a command without keys.</summary>
     public string KeyText =>
         First == Keys.None ? "" : Second == Keys.None ? ExtensionKeys.Format(First) : $"{ExtensionKeys.Format(First)}, {ExtensionKeys.Format(Second)}";
@@ -186,7 +193,10 @@ internal static class Extensions
                 var context = new Context(Path.GetDirectoryName(file)!);
                 Assembly assembly = context.LoadFile(file);
                 foreach (Type type in assembly.GetExportedTypes().Where(IsExtension))
-                    ((IExtension)Activator.CreateInstance(type)!).Initialize(new Host(name));
+                {
+                    var extension = (IExtension)Activator.CreateInstance(type)!;
+                    extension.Initialize(new Host(name, ParseFileTypes(extension.FileExtensions)));
+                }
             }
             // Whatever an extension throws must not keep the program from starting.
             catch (Exception ex)
@@ -200,6 +210,20 @@ internal static class Extensions
             }
             _installed.Add(new ExtensionInfo(name, VersionOf(file), file, error));
         }
+    }
+
+    /// <summary>The file types of "txt;md", also written as "*.txt" or ".txt". Null for every file: "*", or nothing.</summary>
+    private static IReadOnlyList<string>? ParseFileTypes(string? text)
+    {
+        List<string> types = [];
+        foreach (string part in (text ?? "").Split([';', ',', '|', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string type = part.StartsWith("*.", StringComparison.Ordinal) ? part[2..] : part.TrimStart('.');
+            if (type is "*" or "")
+                return null;
+            types.Add(type);
+        }
+        return types.Count == 0 ? null : types;
     }
 
     private static bool IsExtension(Type type) =>
@@ -381,14 +405,14 @@ internal static class Extensions
         }
     }
 
-    private sealed class Host(string extension) : IExtensionHost
+    private sealed class Host(string extension, IReadOnlyList<string>? fileTypes) : IExtensionHost
     {
         public void AddCommand(string name, string keys, Action<IEditor> execute)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
             ArgumentNullException.ThrowIfNull(execute);
             (Keys first, Keys second) = ExtensionKeys.Parse(keys ?? "");
-            _commands.Add(new ExtensionCommand(extension, name, first, second, execute));
+            _commands.Add(new ExtensionCommand(extension, name, first, second, execute, fileTypes));
         }
 
         public void ShowMessage(string text)
