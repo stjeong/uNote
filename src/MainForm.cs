@@ -450,37 +450,32 @@ internal sealed class MainForm : Form
         while (menu.DropDownItems.Count > 0)
             menu.DropDownItems[0].Dispose();
 
-        string? extension = null;
-        foreach (ExtensionCommand command in Extensions.Commands)
+        // One menu for every extension, named after it, with the commands of that extension.
+        foreach (IGrouping<string, ExtensionCommand> extension in Extensions.Commands.GroupBy(command => command.Extension))
         {
-            if (extension is not null && extension != command.Extension)
-                menu.DropDownItems.Add(new ToolStripSeparator());
-            extension = command.Extension;
-            ToolStripMenuItem item = Item(command.Name.Replace("&", "&&"), command.KeyText, () => RunExtension(command));
-            item.ToolTipText = command.Extension;
-            menu.DropDownItems.Add(item);
+            var group = new ToolStripMenuItem(extension.Key.Replace("&", "&&"));
+            // In the order of their keys, so that a key is found by looking down the list. Commands
+            // without keys follow, in the order the extension added them.
+            foreach (ExtensionCommand command in extension.OrderBy(command => command.KeyText.Length == 0)
+                         .ThenBy(command => command.KeyText, StringComparer.OrdinalIgnoreCase))
+                group.DropDownItems.Add(Item(command.Name.Replace("&", "&&"), command.KeyText, () => RunExtension(command)));
+            menu.DropDownItems.Add(group);
         }
         if (Extensions.Commands.Count == 0)
             menu.DropDownItems.Add(new ToolStripMenuItem("(확장 명령 없음)") { Enabled = false });
 
         menu.DropDownItems.Add(new ToolStripSeparator());
-        menu.DropDownItems.Add(Item("확장 폴더 열기(&O)", Keys.None, OpenExtensionFolder));
+        menu.DropDownItems.Add(Item("확장 관리(&M)...", Keys.None, ManageExtensions));
         menu.DropDownItems.Add(Item("확장 다시 읽기(&R)", Keys.None, ReloadExtensions));
         if (Extensions.Errors.Count > 0)
             menu.DropDownItems.Add(Item("읽지 못한 확장(&E)...", Keys.None, ShowExtensionErrors));
     }
 
-    private void OpenExtensionFolder()
+    private void ManageExtensions()
     {
-        try
-        {
-            Directory.CreateDirectory(Extensions.Folder);
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{Extensions.Folder}\"") { UseShellExecute = false })?.Dispose();
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
-        {
-            ShowError($"폴더를 열 수 없습니다.\n\n{ex.Message}");
-        }
+        _chord = Keys.None;
+        using var form = new ExtensionsForm(OpenFolder);
+        form.ShowDialog(this);
     }
 
     private void ReloadExtensions()
@@ -1159,9 +1154,16 @@ internal sealed class MainForm : Form
     /// <summary>Shows the folder that the file is in, as <see cref="OpenContainingFolder"/> does.</summary>
     private void OpenFolderOf(string path)
     {
-        if (Path.GetDirectoryName(path) is not { } folder)
-            return;
+        if (Path.GetDirectoryName(path) is { } folder)
+            OpenFolder(folder, path);
+    }
 
+    /// <summary>
+    /// Shows the folder in TinyExplorer if the Start menu has it. Otherwise Windows Explorer shows
+    /// <paramref name="path"/>: a file selected in the folder, or the folder itself.
+    /// </summary>
+    private void OpenFolder(string folder, string path)
+    {
         if (!HasTinyExplorer())
         {
             OpenInExplorer(path);
@@ -1222,7 +1224,8 @@ internal sealed class MainForm : Form
         try
         {
             // A file that is gone cannot be selected: its folder is opened then.
-            string arguments = File.Exists(path) ? $"/select,\"{path}\"" : $"\"{Path.GetDirectoryName(path)}\"";
+            string arguments = File.Exists(path) ? $"/select,\"{path}\""
+                : Directory.Exists(path) ? $"\"{path}\"" : $"\"{Path.GetDirectoryName(path)}\"";
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", arguments) { UseShellExecute = false })?.Dispose();
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)

@@ -49,7 +49,7 @@ NUL 바이트가 있는 등 텍스트로 볼 수 없는 파일은 읽기 전용 
 
 ### 확장
 
-.NET 클래스 라이브러리로 편집기 명령을 추가할 수 있습니다. 명령은 **확장** 메뉴에 나오고, 지정한 키로 실행됩니다. `Ctrl+M, 3`처럼 두 키를 차례로 누르는 조합도 쓸 수 있습니다.
+.NET 클래스 라이브러리로 편집기 명령을 추가할 수 있습니다. 명령은 **확장** 메뉴 아래에 확장 이름으로 된 하위 메뉴에 나오고, 지정한 키로 실행됩니다. `Ctrl+M, 3`처럼 두 키를 차례로 누르는 조합도 쓸 수 있습니다.
 
 ```csharp
 using uNote.Extensibility;
@@ -66,7 +66,8 @@ public sealed class MyExtension : IExtension
 ```
 
 - 프로젝트는 uNote 폴더의 `uNote.Extensibility.dll`을 참조합니다(`Private="false"`). 인터페이스는 `IExtension`, `IExtensionHost`(`AddCommand`, `ShowMessage`, `OpenFile`), `IEditor`(`FilePath`, `Text`, `SelectedText`, `SelectionStart`, `SelectionLength`, `Select`, `Save`)입니다.
-- 빌드한 DLL을 `%LOCALAPPDATA%\uNote\Extensions\<이름>\<이름>.dll`에 둡니다. 그 DLL이 쓰는 다른 DLL은 같은 폴더에 둡니다. `Extensions` 폴더에 DLL 하나만 바로 두어도 됩니다.
+- **확장 > 확장 관리**에서 설치된 확장의 이름, 버전, 경로를 보고 추가하거나 삭제합니다. "추가"로 DLL을 고르면 확장인지 확인한 뒤, 그 DLL이 참조하는 옆의 DLL과 함께 확장 폴더로 복사합니다. 이름을 누르면 설치된 폴더가 열립니다. 설치했던 원본 DLL이 더 새 버전이거나 더 나중에 빌드된 것이면 그 줄에 "업데이트" 버튼이 나옵니다.
+- 직접 설치하려면 빌드한 DLL을 `%LOCALAPPDATA%\uNote\Extensions\<이름>\<이름>.dll`에 둡니다. 그 DLL이 쓰는 다른 DLL은 같은 폴더에 둡니다. `Extensions` 폴더에 DLL 하나만 바로 두어도 됩니다.
 - uNote를 시작할 때 읽습니다. 실행 중에는 **확장 > 확장 다시 읽기**로 다시 읽을 수 있고, DLL 파일은 잠기지 않으므로 uNote를 켜 둔 채로 다시 빌드할 수 있습니다.
 - 키: `Ctrl+Alt+P`, `F9` 같은 키 하나 또는 `Ctrl+M, 3` 같은 두 키. 첫 키에는 Ctrl이나 Alt가 있어야 합니다(기능 키는 제외). 둘째 키는 Ctrl을 누른 채로 눌러도 됩니다. 확장의 키는 uNote의 단축키보다 먼저 처리됩니다.
 - 읽지 못한 확장은 **확장 > 읽지 못한 확장**에서 이유를 볼 수 있습니다.
@@ -152,7 +153,8 @@ MSIX는 PC가 신뢰하는 인증서로 서명되어 있어야 설치됩니다.
 | `src/TextFile.cs` | 인코딩 판별, 텍스트 파일 읽기와 쓰기 |
 | `src/HexView.cs` | 헥스 덤프와 페이지 이동, PE 탭 |
 | `src/PeFile.cs` | PE 구조 읽기와 해석 |
-| `src/Extensions.cs` | 확장 읽기, 확장 명령과 키 |
+| `src/Extensions.cs` | 확장 읽기, 설치와 삭제, 확장 명령과 키 |
+| `src/ExtensionsForm.cs` | 확장 관리 창 |
 | `extensibility/` | 확장이 참조하는 인터페이스(`uNote.Extensibility.dll`) |
 | `src/Updater.cs` | GitHub 릴리스 확인, 다운로드, 설치 |
 | `src/AboutForm.cs` | 정보 대화 상자 |

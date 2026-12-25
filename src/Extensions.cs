@@ -22,6 +22,17 @@ internal sealed record ExtensionCommand(string Extension, string Name, Keys Firs
     }
 }
 
+/// <summary>An extension in the folder of extensions, whether it could be loaded or not.</summary>
+/// <param name="File">The assembly of the extension.</param>
+/// <param name="Error">Why it could not be loaded, or null if it was.</param>
+internal sealed record ExtensionInfo(string Name, string Version, string File, string? Error)
+{
+    public string Folder => Path.GetDirectoryName(File)!;
+
+    /// <summary>Whether the extension has a folder to itself, rather than lying among others as a single file.</summary>
+    public bool HasOwnFolder => !Folder.Equals(Extensions.Folder, StringComparison.OrdinalIgnoreCase);
+}
+
 /// <summary>Reads and writes keys in the form "Ctrl+M, 3".</summary>
 internal static class ExtensionKeys
 {
@@ -119,6 +130,10 @@ internal static class Extensions
 
     private static readonly List<ExtensionCommand> _commands = [];
     private static readonly List<string> _errors = [];
+    private static readonly List<ExtensionInfo> _installed = [];
+
+    /// <summary>Every extension found by the last <see cref="Load"/>.</summary>
+    public static IReadOnlyList<ExtensionInfo> Installed => _installed;
 
     public static IReadOnlyList<ExtensionCommand> Commands => _commands;
 
@@ -136,6 +151,7 @@ internal static class Extensions
     {
         _commands.Clear();
         _errors.Clear();
+        _installed.Clear();
 
         List<string> files = [];
         try
@@ -164,15 +180,13 @@ internal static class Extensions
                 continue;
 
             int count = _commands.Count;
+            string? error = null;
             try
             {
                 var context = new Context(Path.GetDirectoryName(file)!);
                 Assembly assembly = context.LoadFile(file);
-                foreach (Type type in assembly.GetExportedTypes())
-                {
-                    if (type is { IsClass: true, IsAbstract: false } && typeof(IExtension).IsAssignableFrom(type))
-                        ((IExtension)Activator.CreateInstance(type)!).Initialize(new Host(name));
-                }
+                foreach (Type type in assembly.GetExportedTypes().Where(IsExtension))
+                    ((IExtension)Activator.CreateInstance(type)!).Initialize(new Host(name));
             }
             // Whatever an extension throws must not keep the program from starting.
             catch (Exception ex)
@@ -182,12 +196,167 @@ internal static class Extensions
                 // An extension that failed half way is left out as a whole.
                 _commands.RemoveRange(count, _commands.Count - count);
                 _errors.Add($"{name}: {ex.Message}");
+                error = ex.Message;
             }
+            _installed.Add(new ExtensionInfo(name, VersionOf(file), file, error));
         }
     }
 
+    private static bool IsExtension(Type type) =>
+        type is { IsClass: true, IsAbstract: false } && typeof(IExtension).IsAssignableFrom(type) &&
+        type.GetConstructor(Type.EmptyTypes) is not null;
+
+    /// <summary>The version in the file, without what a build adds after "+". Empty if the file has none.</summary>
+    public static string VersionOf(string file)
+    {
+        try
+        {
+            if (System.Diagnostics.FileVersionInfo.GetVersionInfo(file).ProductVersion is { Length: > 0 } product)
+                return product.Split('+')[0];
+            return AssemblyName.GetAssemblyName(file).Version?.ToString() ?? "";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or ArgumentException)
+        {
+            return "";
+        }
+    }
+
+    /// <summary>In the folder of an installed extension: the full path of the file it was installed from.</summary>
+    private const string SourceFile = ".source";
+
+    /// <summary>
+    /// The file that the extension was installed from, if that is newer now than what is installed: a
+    /// higher version, or the same version written later. Null if there is nothing newer to install.
+    /// </summary>
+    public static string? UpdateOf(ExtensionInfo extension)
+    {
+        try
+        {
+            string note = Path.Combine(extension.Folder, SourceFile);
+            if (!extension.HasOwnFolder || !File.Exists(note))
+                return null;
+            string source = File.ReadAllText(note).Trim();
+            if (source.Length == 0 || !File.Exists(source) || !File.Exists(extension.File))
+                return null;
+
+            (Version theirs, Version ours) = (Number(source), Number(extension.File));
+            if (theirs > ours)
+                return source;
+            return theirs == ours && File.GetLastWriteTimeUtc(source) > File.GetLastWriteTimeUtc(extension.File) ? source : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+
+        // Without what follows the numbers, as "-beta" of "1.2.0-beta".
+        static Version Number(string file) =>
+            Version.TryParse(new string(VersionOf(file).TakeWhile(letter => char.IsAsciiDigit(letter) || letter == '.').ToArray()), out Version? version)
+                ? version : new Version(0, 0);
+    }
+
+    /// <summary>
+    /// Says why the file cannot be installed as an extension: it is not a .NET assembly that can be loaded,
+    /// or it has no public class that implements <see cref="IExtension"/>. Null if it can. The code of the
+    /// file is not run.
+    /// </summary>
+    public static string? Check(string file)
+    {
+        var context = new Context(Path.GetDirectoryName(file)!, collectible: true);
+        try
+        {
+            return context.LoadFile(file).GetExportedTypes().Any(IsExtension)
+                ? null
+                : "IExtension을 구현하고 매개 변수 없는 생성자가 있는 공개 클래스가 없습니다.";
+        }
+        // Whatever loading a file of unknown kind throws.
+        catch (Exception ex)
+        {
+            return ex is BadImageFormatException ? ".NET 어셈블리가 아닙니다." : ex.Message;
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    /// <summary>Where <see cref="Install"/> puts the extension of the file.</summary>
+    public static string InstallFolder(string file) => Path.Combine(Folder, Path.GetFileNameWithoutExtension(file));
+
+    /// <summary>
+    /// Copies the assembly into a folder of its own under <see cref="Folder"/>, with its symbols and with
+    /// the assemblies next to it that it refers to. Files that are there already are overwritten.
+    /// </summary>
+    /// <exception cref="IOException">Also if the file is in that folder already.</exception>
+    public static void Install(string file)
+    {
+        file = Path.GetFullPath(file);
+        string source = Path.GetDirectoryName(file)!;
+        string target = InstallFolder(file);
+        if (source.Equals(target, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("이미 확장 폴더에 있는 파일입니다.");
+
+        Directory.CreateDirectory(target);
+        foreach (string assembly in WithReferences(file))
+        {
+            File.Copy(assembly, Path.Combine(target, Path.GetFileName(assembly)), overwrite: true);
+            string symbols = Path.ChangeExtension(assembly, ".pdb");
+            if (File.Exists(symbols))
+                File.Copy(symbols, Path.Combine(target, Path.GetFileName(symbols)), overwrite: true);
+        }
+        // Where it came from, to look there for a newer one later.
+        File.WriteAllText(Path.Combine(target, SourceFile), file);
+    }
+
+    /// <summary>The assembly, and the assemblies in its folder that it refers to, directly or through those.</summary>
+    private static List<string> WithReferences(string file)
+    {
+        string folder = Path.GetDirectoryName(file)!;
+        string own = typeof(IExtension).Assembly.GetName().Name!;
+        List<string> files = [file];
+        for (int i = 0; i < files.Count; i++)
+        {
+            try
+            {
+                using var stream = File.OpenRead(files[i]);
+                using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
+                if (!pe.HasMetadata)
+                    continue;
+                var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                foreach (var handle in reader.AssemblyReferences)
+                {
+                    string name = reader.GetString(reader.GetAssemblyReference(handle).Name);
+                    string path = Path.Combine(folder, name + ".dll");
+                    if (!name.Equals(own, StringComparison.OrdinalIgnoreCase) && File.Exists(path) &&
+                        !files.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        files.Add(path);
+                }
+            }
+            catch (BadImageFormatException)
+            {
+                // A file that is not an assembly after all refers to nothing.
+            }
+        }
+        return files;
+    }
+
+    /// <summary>What <see cref="Remove"/> deletes: the folder of the extension, or its file if it has no folder of its own.</summary>
+    public static string RemovalOf(ExtensionInfo extension) => extension.HasOwnFolder ? extension.Folder : extension.File;
+
+    /// <summary>Deletes the files of the extension: its folder, or the single file if it has no folder of its own.</summary>
+    public static void Remove(ExtensionInfo extension)
+    {
+        if (extension.HasOwnFolder)
+        {
+            Directory.Delete(extension.Folder, recursive: true);
+            return;
+        }
+        File.Delete(extension.File);
+        File.Delete(Path.ChangeExtension(extension.File, ".pdb"));
+    }
+
     /// <summary>Loads an extension and the assemblies next to it, apart from those of other extensions.</summary>
-    private sealed class Context(string folder) : AssemblyLoadContext(null)
+    private sealed class Context(string folder, bool collectible = false) : AssemblyLoadContext(null, collectible)
     {
         public Assembly LoadFile(string path)
         {

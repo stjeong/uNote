@@ -6,3 +6,4 @@ artifacts/
 requirements.txt
 .claude.conv.*
 samples/
+.myide/
