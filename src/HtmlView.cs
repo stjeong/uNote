@@ -53,6 +53,11 @@ internal sealed class HtmlView : Control
     private const string DetailsLink = "\0details:";
     /// <summary>The details elements, by their place in the document, that the user opened or closed.</summary>
     private readonly HashSet<int> _toggledDetails = [];
+    /// <summary>What a click on the copy button of a code block links to.</summary>
+    private const string CopyLink = "\0copy";
+    /// <summary>The copy button that was clicked a moment ago, which says so for a while.</summary>
+    private Shape? _copied;
+    private readonly System.Windows.Forms.Timer _copiedTimer = new() { Interval = 1500 };
 
     /// <summary>The user scrolled: the text line now at the top edge.</summary>
     public event Action<double>? LineScrolled;
@@ -62,6 +67,12 @@ internal sealed class HtmlView : Control
 
     public HtmlView()
     {
+        _copiedTimer.Tick += (_, _) =>
+        {
+            _copiedTimer.Stop();
+            _copied = null;
+            Invalidate();
+        };
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
         TabStop = true;
@@ -92,6 +103,7 @@ internal sealed class HtmlView : Control
         if (disposing)
         {
             _resizeTimer.Dispose();
+            _copiedTimer.Dispose();
             _images.Dispose();
             _fonts.Dispose();
         }
@@ -591,7 +603,10 @@ internal sealed class HtmlView : Control
         _selecting = false;
         if (!HasSelection && _pressedLink is { } link && LinkAt(ToDocument(e.Location)) == link)
         {
-            Open(link);
+            if (link == CopyLink)
+                CopyCode(ToDocument(e.Location));
+            else
+                Open(link);
             return;
         }
         UpdateMarks();
@@ -622,6 +637,73 @@ internal sealed class HtmlView : Control
         Invalidate();
 
         static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+    }
+
+    /// <summary>Puts the text of the code block on the clipboard, whose copy button is at the point.</summary>
+    private void CopyCode(Point point)
+    {
+        Shape? button = _shapes.FindLast(shape => shape.Kind == ShapeKind.Copy && shape.Rect.Contains(point));
+        if (button?.Text is not { Length: > 0 } text)
+            return;
+        try
+        {
+            Clipboard.SetText(text.Replace("\n", "\r\n"));
+        }
+        catch (ExternalException)
+        {
+            // Another program holds the clipboard.
+            return;
+        }
+
+        _copied = button;
+        _copiedTimer.Stop();
+        _copiedTimer.Start();
+        Invalidate();
+    }
+
+    /// <summary>The copy buttons of the code blocks: over the text, which may run under them.</summary>
+    private void DrawCopyButtons(Graphics g, Rectangle clip, int ox, int oy)
+    {
+        Font? font = null;
+        try
+        {
+            foreach (Shape shape in _shapes)
+            {
+                if (shape.Kind != ShapeKind.Copy || !shape.Rect.IntersectsWith(clip))
+                    continue;
+
+                Rectangle r = shape.Rect;
+                r.Offset(ox, oy);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = RoundedPath(new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1), (int)MathF.Round(5 * _scale)))
+                using (var brush = new SolidBrush(shape.Color))
+                using (var pen = new Pen(shape.Color2, Math.Max(1, MathF.Round(_scale))))
+                {
+                    g.FillPath(brush, path);
+                    g.DrawPath(pen, path);
+                }
+                font ??= new Font("Malgun Gothic", Math.Max(6, 12 * _scale), GraphicsUnit.Pixel);
+                TextRenderer.DrawText(g, shape == _copied ? "복사됨" : "복사", font, r,
+                    Theme.Pick(Color.FromArgb(0x59, 0x63, 0x6e), Color.FromArgb(0xb4, 0xbc, 0xc6)),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            }
+        }
+        finally
+        {
+            font?.Dispose();
+        }
+    }
+
+    private static GraphicsPath RoundedPath(Rectangle r, int radius)
+    {
+        int d = Math.Max(2, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+        var path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     private void Open(string link)
@@ -723,6 +805,7 @@ internal sealed class HtmlView : Control
         {
             g.ReleaseHdc(dc);
         }
+        DrawCopyButtons(g, clip, ox, oy);
     }
 
     private void DrawText(nint dc, Frag frag, int ox, int oy)
@@ -768,6 +851,9 @@ internal sealed class HtmlView : Control
 
     private void DrawShape(Graphics g, Shape shape, int ox, int oy)
     {
+        // Drawn after the text: see DrawCopyButtons.
+        if (shape.Kind == ShapeKind.Copy)
+            return;
         Rectangle r = shape.Rect;
         r.Offset(ox, oy);
         int radius = shape.Radius > 0 ? shape.Radius : (int)MathF.Round(6 * _scale);
@@ -966,7 +1052,7 @@ internal sealed class HtmlView : Control
         public int Height => Font.Height;
     }
 
-    private enum ShapeKind { Fill, Round, RoundFrame, Dotted, Image, Disc, Circle, Square, Check, Checked, Frame, Ellipse, Polygon, Line }
+    private enum ShapeKind { Fill, Round, RoundFrame, Dotted, Image, Disc, Circle, Square, Check, Checked, Frame, Ellipse, Polygon, Line, Copy }
 
     private sealed class Shape
     {
@@ -975,6 +1061,8 @@ internal sealed class HtmlView : Control
         public Color Color, Color2;
         public Image? Image;
         public string? Href;
+        /// <summary>Of a copy button: the text it copies.</summary>
+        public string? Text;
 
         // For the shapes of a diagram.
         /// <summary>The corners of a polygon or the way of a line, counted from the corner of the rectangle.</summary>
@@ -1285,6 +1373,18 @@ internal sealed class HtmlView : Control
                     _y += padY;
                     int boxWidth = Math.Max(width >= Huge / 2 ? 0 : width, right - x + padX);
                     back.Rect = new Rectangle(x, top, boxWidth, _y - top);
+                    // A fenced code block with an info string has a button that copies its text.
+                    if (CopyText(node) is { Length: > 0 } copy)
+                    {
+                        // At the right end of what is in view: a block wider than that is scrolled sideways.
+                        int inView = width >= Huge / 2 ? boxWidth : Math.Min(boxWidth, width);
+                        int buttonWidth = Px(52), buttonHeight = Px(24), gap = Px(6);
+                        Shape button = Add(ShapeKind.Copy,
+                            new Rectangle(x + Math.Max(gap, inView - gap - buttonWidth), top + gap, buttonWidth, buttonHeight),
+                            colors.Back, colors.Border);
+                        button.Href = CopyLink;
+                        button.Text = copy;
+                    }
                     Sink.MaxRight = Math.Max(Sink.MaxRight, x + boxWidth);
                     Sink.MinRight = Math.Max(Sink.MinRight, right + padX);
                     End(em);
@@ -1382,6 +1482,36 @@ internal sealed class HtmlView : Control
                 Children(node.Children.FindAll(child => child != summary), x, width, style, align);
             }
             End(em);
+        }
+
+        /// <summary>
+        /// The text of a fenced code block that names what it holds (```csharp), which is the code element
+        /// with a language class that Markdig makes of it. Null for any other block.
+        /// </summary>
+        private static string? CopyText(HtmlNode node)
+        {
+            if (node.Tag != "pre" || node.Children.Find(child => child.Tag == "code") is not { } code)
+                return null;
+            if (code.Attr("class") is not { } classes ||
+                !classes.Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(name => name.StartsWith("language-", StringComparison.Ordinal)))
+                return null;
+
+            var text = new StringBuilder();
+            Gather(code);
+            return text.ToString().TrimEnd('\n', '\r');
+
+            void Gather(HtmlNode parent)
+            {
+                foreach (HtmlNode child in parent.Children)
+                {
+                    if (child.Tag is null)
+                        text.Append(child.Text);
+                    else if (child.Tag == "br")
+                        text.Append('\n');
+                    else
+                        Gather(child);
+                }
+            }
         }
 
         // ------------------------------------------------------------ diagrams
