@@ -5,6 +5,10 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "uNote", "src\uNote.csproj", "{16D64055-FABF-41C6-A99C-46B4AC0DEBA4}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "extensibility", "extensibility", "{7E988FA0-D342-8F36-D470-2EEE3C54F6A0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "uNote.Extensibility", "extensibility\uNote.Extensibility.csproj", "{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -27,8 +31,23 @@ Global
 		{16D64055-FABF-41C6-A99C-46B4AC0DEBA4}.Release|x64.Build.0 = Release|Any CPU
 		{16D64055-FABF-41C6-A99C-46B4AC0DEBA4}.Release|x86.ActiveCfg = Release|Any CPU
 		{16D64055-FABF-41C6-A99C-46B4AC0DEBA4}.Release|x86.Build.0 = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|x64.Build.0 = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Debug|x86.Build.0 = Debug|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|Any CPU.Build.0 = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|x64.ActiveCfg = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|x64.Build.0 = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|x86.ActiveCfg = Release|Any CPU
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{95D4DB12-FF89-4FD9-BD26-90623D9A28E5} = {7E988FA0-D342-8F36-D470-2EEE3C54F6A0}
 	EndGlobalSection
 EndGlobal

@@ -24,6 +24,7 @@ internal static class Program
         Theme.Start();
         EditorFont.Start();
         Updater.RemoveOldFilesLater();
+        Extensions.Load();
 #if !DEBUG
         // Not from a build for debugging, which would put itself in the place of the installed program.
         FileAssociation.Register();

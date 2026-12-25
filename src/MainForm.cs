@@ -424,7 +424,12 @@ internal sealed class MainForm : Form
         help.DropDownItems.Add(new ToolStripSeparator());
         help.DropDownItems.Add(Item("정보(&A)", Keys.None, ShowAbout));
 
-        _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, help });
+        // The commands of the extensions. Filled each time it opens: the extensions can be read again.
+        var extensions = new ToolStripMenuItem("확장(&X)");
+        FillExtensions(extensions);
+        extensions.DropDownOpening += (_, _) => FillExtensions(extensions);
+
+        _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, extensions, help });
     }
 
     private static ToolStripMenuItem Item(string text, Keys shortcut, Action action)
@@ -439,6 +444,137 @@ internal sealed class MainForm : Form
     {
         return new ToolStripMenuItem(text, null, (_, _) => action()) { ShortcutKeyDisplayString = shortcutText };
     }
+
+    private void FillExtensions(ToolStripMenuItem menu)
+    {
+        while (menu.DropDownItems.Count > 0)
+            menu.DropDownItems[0].Dispose();
+
+        string? extension = null;
+        foreach (ExtensionCommand command in Extensions.Commands)
+        {
+            if (extension is not null && extension != command.Extension)
+                menu.DropDownItems.Add(new ToolStripSeparator());
+            extension = command.Extension;
+            ToolStripMenuItem item = Item(command.Name.Replace("&", "&&"), command.KeyText, () => RunExtension(command));
+            item.ToolTipText = command.Extension;
+            menu.DropDownItems.Add(item);
+        }
+        if (Extensions.Commands.Count == 0)
+            menu.DropDownItems.Add(new ToolStripMenuItem("(확장 명령 없음)") { Enabled = false });
+
+        menu.DropDownItems.Add(new ToolStripSeparator());
+        menu.DropDownItems.Add(Item("확장 폴더 열기(&O)", Keys.None, OpenExtensionFolder));
+        menu.DropDownItems.Add(Item("확장 다시 읽기(&R)", Keys.None, ReloadExtensions));
+        if (Extensions.Errors.Count > 0)
+            menu.DropDownItems.Add(Item("읽지 못한 확장(&E)...", Keys.None, ShowExtensionErrors));
+    }
+
+    private void OpenExtensionFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(Extensions.Folder);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{Extensions.Folder}\"") { UseShellExecute = false })?.Dispose();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            ShowError($"폴더를 열 수 없습니다.\n\n{ex.Message}");
+        }
+    }
+
+    private void ReloadExtensions()
+    {
+        _chord = Keys.None;
+        Extensions.Load();
+        _messageLabel.Text = $"확장 명령 {Extensions.Commands.Count}개를 읽었습니다.";
+        if (Extensions.Errors.Count > 0)
+            ShowExtensionErrors();
+    }
+
+    private void ShowExtensionErrors()
+    {
+        ShowError("읽지 못한 확장이 있습니다.\n\n" + string.Join("\n\n", Extensions.Errors));
+    }
+
+    /// <summary>The first key of a command with two keys, while the second is waited for. None otherwise.</summary>
+    private Keys _chord;
+
+    /// <summary>
+    /// Runs the extension command that the key stands for, or takes the key as the first of two.
+    /// Returns false if the key is not for an extension. The editor asks before it handles a key itself.
+    /// </summary>
+    internal bool RunExtensionKey(Keys keys)
+    {
+        if (Extensions.Commands.Count == 0 || Current is null)
+        {
+            _chord = Keys.None;
+            return false;
+        }
+
+        // A modifier that goes down on its own, before the key it belongs to.
+        Keys code = keys & Keys.KeyCode;
+        if (code is Keys.ControlKey or Keys.ShiftKey or Keys.Menu)
+            return false;
+
+        if (_chord != Keys.None)
+        {
+            Keys first = _chord;
+            _chord = Keys.None;
+            // The input method has taken the key for a character that is being composed.
+            if (code == Keys.ProcessKey)
+            {
+                _messageLabel.Text = "";
+                return false;
+            }
+
+            if (Extensions.Commands.FirstOrDefault(command => command.First == first && command.IsSecond(keys)) is { } second)
+                RunExtension(second);
+            else
+                _messageLabel.Text = $"({ExtensionKeys.Format(first)}, {ExtensionKeys.Format(keys)}) 키 조합은 명령이 아닙니다.";
+            return true;
+        }
+
+        if (Extensions.Commands.FirstOrDefault(command => command.First == keys && command.Second == Keys.None) is { } single)
+        {
+            RunExtension(single);
+            return true;
+        }
+        if (Extensions.Commands.Any(command => command.First == keys && command.Second != Keys.None))
+        {
+            _chord = keys;
+            _messageLabel.Text = $"({ExtensionKeys.Format(keys)}) 키를 눌렀습니다. 명령의 두 번째 키를 기다리는 중...";
+            return true;
+        }
+        return false;
+    }
+
+    private void RunExtension(ExtensionCommand command)
+    {
+        if (Current is not { } page)
+        {
+            _messageLabel.Text = "확장 명령은 텍스트를 편집하는 탭에서 쓸 수 있습니다.";
+            return;
+        }
+
+        Extensions.Window = this;
+        _messageLabel.Text = "";
+        try
+        {
+            command.Execute(new ExtensionEditor(page, () => Save(page)));
+        }
+        // Whatever the code of an extension throws is shown, and the program goes on.
+        catch (Exception ex)
+        {
+            ShowError($"확장 명령 \"{command.Name}\"({command.Extension})에서 오류가 났습니다.\n\n{ex.Message}");
+        }
+    }
+
+    /// <summary>Shows a text of an extension in the status bar.</summary>
+    internal void ShowStatus(string text) => _messageLabel.Text = text;
+
+    /// <summary>Opens a file for an extension.</summary>
+    internal void OpenFromExtension(string path) => OpenFile(path);
 
     /// <summary>Smallest window size, in pixels at 100% scale.</summary>
     private static readonly Size SmallestSize = new(600, 400);
@@ -813,6 +949,8 @@ internal sealed class MainForm : Form
         if (_tabs.TabCount == 0)
             NewTab();
         UpdateUi();
+        if (Extensions.Errors.Count > 0)
+            _messageLabel.Text = "읽지 못한 확장이 있습니다. 확장 메뉴에서 확인할 수 있습니다.";
     }
 
     /// <summary>Opens the files of the last session that still exist, each shown the way it was.</summary>
@@ -954,6 +1092,10 @@ internal sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        // The keys of extension commands come first: an extension may take a key that the program uses.
+        if (RunExtensionKey(keyData))
+            return true;
+
         // Keys of a preview that stands alone, pressed while the focus is not inside it. With the editor
         // in view these keys belong to the editor.
         if (Current is { PreviewOnly: true } && IsPreviewKey(keyData))

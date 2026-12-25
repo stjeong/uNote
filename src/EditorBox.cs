@@ -665,6 +665,10 @@ internal sealed class EditorBox : RichTextBox
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        // Before the keys below are taken: a command of an extension may use one of them.
+        if (FindForm() is MainForm window && window.RunExtensionKey(keyData))
+            return true;
+
         switch (keyData)
         {
             case Keys.Control | Keys.V:
