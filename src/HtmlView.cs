@@ -13,7 +13,7 @@ namespace uNote;
 /// no scripts: an HTML page is not for this view.
 /// </summary>
 [DesignerCategory("Code")]
-internal sealed class HtmlView : Control
+internal sealed partial class HtmlView : Control
 {
     private const float BaseSize = 15f;
     private const int Huge = 1 << 24;
@@ -1136,6 +1136,8 @@ internal sealed class HtmlView : Control
         /// <summary>Lets through what is behind it, so that a subgraph inside another one is a shade stronger.</summary>
         public readonly Color GroupBack = dark ? Color.FromArgb(20, 255, 255, 255) : Color.FromArgb(14, 40, 70, 120);
         public readonly Color GroupBorder = dark ? Rgb(0x5a636e) : Rgb(0xaab4c0);
+        public readonly Color NoteBack = dark ? Rgb(0x4a4520) : Rgb(0xfff5ad);
+        public readonly Color NoteBorder = dark ? Rgb(0x8a8433) : Rgb(0xaaaa33);
 
         /// <summary>The color of a class of the XML and JSON outlines, and whether it is bold.</summary>
         public (Color Color, bool Bold)? OfClass(string name) => name switch
@@ -1166,7 +1168,7 @@ internal sealed class HtmlView : Control
     // ---------------------------------------------------------------- layout
 
     /// <summary>Lays a document out for one width: blocks from top to bottom, text in lines.</summary>
-    private sealed class Engine(HtmlView view, Palette colors, float scale, string? folder)
+    private sealed partial class Engine(HtmlView view, Palette colors, float scale, string? folder)
     {
         public Sink Sink = new();
 
@@ -1314,7 +1316,7 @@ internal sealed class HtmlView : Control
             string? tag = node.Tag;
             if (tag is "div" or "pre" && DiagramSource(node) is { } source)
             {
-                if (Diagram(node, source, x, width, style))
+                if (Diagram(node, source, x, width, style) || Sequence(node, source, x, width, style))
                     return;
                 // A diagram this view cannot draw is shown as its text.
                 tag = "pre";
