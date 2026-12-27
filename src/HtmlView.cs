@@ -722,15 +722,79 @@ internal sealed partial class HtmlView : Control
         }
         if (link.StartsWith('#'))
         {
-            string id = Uri.UnescapeDataString(link[1..]);
-            if (_ids.TryGetValue(id, out int top))
-            {
-                ScrollTop = top;
-                RaiseScrolled();
-            }
+            ScrollToId(Uri.UnescapeDataString(link[1..]));
             return;
         }
-        PreviewPanel.OpenExternal(link);
+        if (FileOf(link) is var (path, id))
+            FileLinkClicked?.Invoke(path, id);
+        else
+            PreviewPanel.OpenExternal(link);
+    }
+
+    /// <summary>
+    /// A link to a file was clicked: the full path of the file, and the id of the place in it that the
+    /// link names after "#", or null.
+    /// </summary>
+    public event Action<string, string?>? FileLinkClicked;
+
+    /// <summary>Scrolls to the element with the id, a heading as a rule. False if there is none.</summary>
+    public bool ScrollToId(string id)
+    {
+        if (!_ids.TryGetValue(id, out int top))
+        {
+            // Written by hand, the id may differ in its letter case.
+            string? other = _ids.Keys.FirstOrDefault(key => key.Equals(id, StringComparison.OrdinalIgnoreCase));
+            if (other is null)
+                return false;
+            top = _ids[other];
+        }
+        ScrollTop = top;
+        RaiseScrolled();
+        return true;
+    }
+
+    /// <summary>
+    /// The file that a link names, with the id after "#": a path relative to the folder of the document,
+    /// a full path or a "file:" address. Null for the links that are not to a file, such as "https:".
+    /// </summary>
+    private (string Path, string? Id)? FileOf(string link)
+    {
+        string? id = null;
+        int hash = link.IndexOf('#');
+        if (hash >= 0)
+        {
+            id = Uri.UnescapeDataString(link[(hash + 1)..]);
+            link = link[..hash];
+        }
+        if (id is { Length: 0 })
+            id = null;
+
+        try
+        {
+            if (link.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                return Uri.TryCreate(link, UriKind.Absolute, out Uri? file) ? (Path.GetFullPath(file.LocalPath), id) : null;
+
+            // A scheme has two letters or more, which tells "https:" from the drive of "C:\a.md".
+            int colon = link.IndexOf(':');
+            if (colon > 1 && link[..colon].All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '-' or '.'))
+                return null;
+
+            string path = Uri.UnescapeDataString(link).Trim();
+            if (path.Length == 0)
+                return null;
+            if (!Path.IsPathFullyQualified(path))
+            {
+                if (_folder is null)
+                    return null;
+                path = Path.Combine(_folder, path);
+            }
+            return (Path.GetFullPath(path), id);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or UriFormatException or InvalidOperationException)
+        {
+            // Not a path that Windows can use.
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------- painting

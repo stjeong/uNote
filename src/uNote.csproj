@@ -11,7 +11,7 @@
     <RollForward>Major</RollForward>
     <RootNamespace>uNote</RootNamespace>
     <AssemblyName>uNote</AssemblyName>
-    <Version>1.0.83</Version>
+    <Version>1.0.84</Version>
     <ApplicationIcon>uNote.ico</ApplicationIcon>
   </PropertyGroup>
 

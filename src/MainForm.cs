@@ -311,6 +311,7 @@ internal sealed class MainForm : Form
         DpiChanged += (_, _) => BeginInvoke(PlacePreviewButton);
         // Keys pressed while the preview has the focus do not reach the form: its shortcuts are run from here.
         _preview.ShortcutPressed += RunShortcut;
+        _preview.FileLinkClicked += OpenLinkedFile;
         _previewTimer.Tick += (_, _) => SyncPreview();
         _scrollTimer.Tick += (_, _) => SyncPreviewScroll();
         _preview.LineScrolled += line =>
@@ -722,6 +723,81 @@ internal sealed class MainForm : Form
                 ReleaseCapture();
                 SendMessage(window.Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             });
+        }
+    }
+
+    /// <summary>
+    /// A link to a file was clicked in the preview: the file is shown in a window of its own, with the
+    /// preview as this tab has it, at the heading that the link names. A file that is open already is
+    /// shown where it is.
+    /// </summary>
+    private void OpenLinkedFile(string path, string? heading)
+    {
+        if (!File.Exists(path))
+        {
+            _messageLabel.Text = $"링크의 파일이 없습니다: {path}";
+            return;
+        }
+
+        foreach (MainForm open in Application.OpenForms.OfType<MainForm>())
+        {
+            if (open.FindTab(path) is { } shown)
+            {
+                open._tabs.SelectedTab = shown;
+                if (open != this)
+                    Remote.BringToFront(open.Handle);
+                open.ShowHeading(shown, heading);
+                return;
+            }
+        }
+
+        MainForm main = _mainWindow ?? this;
+        var window = new MainForm([], main);
+        TabPage tab;
+        try
+        {
+            tab = window.CreateTab(path, hexDump: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            window.Dispose();
+            ShowError($"파일을 열 수 없습니다.\n\n{path}\n\n{ex.Message}");
+            return;
+        }
+
+        RecentFiles.Add(path);
+        main._floats.Add(window);
+        if (window._wordWrap != _wordWrap)
+            window.ToggleWordWrap();
+        if (tab is DocPage { HasPreview: true } document && Current is { PreviewOn: true } from)
+            (document.PreviewOn, document.PreviewOnly) = (true, from.PreviewOnly);
+        window.Adopt(tab);
+
+        // As large as this window, a little to the right of and below it.
+        Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        int step = 32 * DeviceDpi / 96;
+        window.StartPosition = FormStartPosition.Manual;
+        window.Bounds = new Rectangle(bounds.X + step, bounds.Y + step, bounds.Width, bounds.Height);
+        window.Show();
+        window.Activate();
+        // After the window has shown its tab, which it does once it is up.
+        window.BeginInvoke(() => window.ShowHeading(tab, heading));
+    }
+
+    /// <summary>Scrolls the tab, if it is the current one, to the heading of its Markdown with the id.</summary>
+    private void ShowHeading(TabPage tab, string? id)
+    {
+        if (id is null || IsDisposed || tab is not DocPage { IsMarkdownFile: true } page || Current != page)
+            return;
+
+        // The preview knows where it shows the heading, and the editor follows it. Without the preview
+        // the editor goes to the line of the heading.
+        if (page.PreviewOn && _preview.ScrollToId(id))
+            return;
+        if (PreviewPanel.HeadingLine(page.Editor.Text, id) is { } line)
+        {
+            page.Editor.ScrollToLine(line);
+            _syncedLine = double.NaN;
         }
     }
 

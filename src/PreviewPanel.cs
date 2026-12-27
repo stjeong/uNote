@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using Markdig;
+using Markdig.Extensions.AutoIdentifiers;
 using Markdig.Renderers.Html;
 using Markdig.Syntax;
 using TinyWebViewClient;
@@ -25,8 +26,43 @@ internal enum PreviewKind
 [DesignerCategory("Code")]
 internal sealed class PreviewPanel : Panel
 {
-    private static readonly MarkdownPipeline Pipeline =
-        new MarkdownPipelineBuilder().UseAdvancedExtensions().Build();
+    private static readonly MarkdownPipeline Pipeline = BuildPipeline();
+
+    /// <summary>
+    /// The headings get their ids the way GitHub makes them, which keeps the letters that are not ASCII:
+    /// "예시로 보기" is "#예시로-보기" in a link.
+    /// </summary>
+    private static MarkdownPipeline BuildPipeline()
+    {
+        MarkdownPipelineBuilder builder = new MarkdownPipelineBuilder().UseAdvancedExtensions();
+        int index = builder.Extensions.FindIndex(extension => extension is AutoIdentifierExtension);
+        var identifiers = new AutoIdentifierExtension(AutoIdentifierOptions.GitHub);
+        if (index >= 0)
+            builder.Extensions[index] = identifiers;
+        else
+            builder.Extensions.Add(identifiers);
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// A link to a file was clicked in the preview of Markdown: the full path of the file, and the id of
+    /// the heading that the link names after "#", or null.
+    /// </summary>
+    public event Action<string, string?>? FileLinkClicked;
+
+    /// <summary>Scrolls the preview to the heading with the id. False if it shows none with it.</summary>
+    public bool ScrollToId(string id) => _web is null && _view.Visible && _view.ScrollToId(id);
+
+    /// <summary>The line of the Markdown, counted from 0, that has the heading with the id. Null if there is none.</summary>
+    public static int? HeadingLine(string markdown, string id)
+    {
+        foreach (HeadingBlock heading in Markdown.Parse(markdown, Pipeline).Descendants<HeadingBlock>())
+        {
+            if (string.Equals(heading.TryGetAttributes()?.Id, id, StringComparison.OrdinalIgnoreCase))
+                return heading.Line;
+        }
+        return null;
+    }
 
     private readonly HtmlView _view = new() { Dock = DockStyle.Fill };
     /// <summary>The viewer for an HTML file. Null while none is previewed.</summary>
@@ -92,6 +128,7 @@ internal sealed class PreviewPanel : Panel
     {
         _view.LineScrolled += line => LineScrolled?.Invoke(line);
         _view.ShortcutPressed += keys => ShortcutPressed?.Invoke(keys) == true;
+        _view.FileLinkClicked += (path, id) => FileLinkClicked?.Invoke(path, id);
         Controls.Add(_view);
     }
 
