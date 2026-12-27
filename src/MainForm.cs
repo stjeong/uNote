@@ -1137,6 +1137,13 @@ internal sealed class MainForm : Form
             return true;
         }
 
+        // The menu shows Ctrl+F for the find window; Ctrl+H does the same.
+        if (keyData == (Keys.Control | Keys.H))
+        {
+            ShowFind();
+            return true;
+        }
+
         // The menu shows Ctrl+W for closing a tab; Ctrl+F4 does the same.
         if (keyData == (Keys.Control | Keys.F4))
         {
@@ -1147,7 +1154,7 @@ internal sealed class MainForm : Form
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
-    /// <summary>Most files listed under "열기" of the tab menu.</summary>
+    /// <summary>Most files listed under "열기" of the tab menu, and under each period of it.</summary>
     private const int MaxSiblings = 100;
 
     private static string? PathOf(TabPage? tab) => tab switch
@@ -1269,50 +1276,109 @@ internal sealed class MainForm : Form
         }
     }
 
-    /// <summary>Lists the files in the folder of the current tab's file that have its extension.</summary>
+    /// <summary>
+    /// Lists the files in the folder of the current tab's file that have its extension: those changed today
+    /// directly, the older ones under the period that they were changed in.
+    /// </summary>
     private void FillSiblings(ToolStripMenuItem menu)
     {
-        while (menu.DropDownItems.Count > 0)
-            menu.DropDownItems[0].Dispose();
+        ClearItems(menu);
 
         TabPage? tab = _tabs.SelectedTab;
-        var names = new List<string>();
-        string? folder = null;
-        if (PathOf(tab) is { } current && Path.GetDirectoryName(current) is { Length: > 0 } directory)
-        {
-            folder = directory;
-            string extension = Path.GetExtension(current);
-            try
-            {
-                // Compared here, because the pattern "*.txt" of Windows also finds ".txt2" and the like.
-                // The file changed last comes first. Files changed at the same time are in the order of their names.
-                names.AddRange(new DirectoryInfo(directory).EnumerateFiles()
-                    .Where(file => file.Extension.Equals(extension, StringComparison.OrdinalIgnoreCase))
-                    .Select(file => (file.Name, file.LastWriteTimeUtc))
-                    .OrderByDescending(file => file.LastWriteTimeUtc)
-                    .ThenBy(file => file.Name, StringComparer.CurrentCultureIgnoreCase)
-                    .Select(file => file.Name));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // The folder is gone or may not be read: nothing to list.
-            }
+        if (PathOf(tab) is not { } current || Path.GetDirectoryName(current) is not { Length: > 0 } directory)
+            return;
 
-            string currentName = Path.GetFileName(current);
-            foreach (string name in names.Take(MaxSiblings))
-            {
-                string path = Path.Combine(directory, name);
-                var item = new ToolStripMenuItem(name.Replace("&", "&&"), null, (_, _) => OpenInTab(tab!, path))
-                {
-                    // The file of the tab itself is shown, marked.
-                    Checked = name.Equals(currentName, StringComparison.OrdinalIgnoreCase),
-                };
-                item.Enabled = !item.Checked;
-                menu.DropDownItems.Add(item);
-            }
-            if (names.Count > MaxSiblings)
-                menu.DropDownItems.Add(new ToolStripMenuItem($"(외 {names.Count - MaxSiblings:N0}개)") { Enabled = false });
+        var files = new List<(string Name, DateTime Changed)>();
+        string extension = Path.GetExtension(current);
+        try
+        {
+            // Compared here, because the pattern "*.txt" of Windows also finds ".txt2" and the like.
+            // The file changed last comes first. Files changed at the same time are in the order of their names.
+            files.AddRange(new DirectoryInfo(directory).EnumerateFiles()
+                .Where(file => file.Extension.Equals(extension, StringComparison.OrdinalIgnoreCase))
+                .Select(file => (file.Name, Changed: file.LastWriteTime))
+                .OrderByDescending(file => file.Changed)
+                .ThenBy(file => file.Name, StringComparer.CurrentCultureIgnoreCase));
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The folder is gone or may not be read: nothing to list.
+        }
+
+        DateTime today = DateTime.Today;
+        var groups = files.ToLookup(file => PeriodOf(file.Changed.Date, today));
+        AddSiblings(menu.DropDownItems, groups[0], tab!, current);
+        for (int period = 1; period < PeriodNames.Length; period++)
+        {
+            if (!groups[period].Any())
+                continue;
+
+            var group = new ToolStripMenuItem(PeriodNames[period]);
+            AddSiblings(group.DropDownItems, groups[period], tab!, current);
+            menu.DropDownItems.Add(group);
+        }
+    }
+
+    /// <summary>Removes the items of the menu, with those of its submenus.</summary>
+    private static void ClearItems(ToolStripMenuItem menu)
+    {
+        while (menu.DropDownItems.Count > 0)
+        {
+            ToolStripItem item = menu.DropDownItems[0];
+            if (item is ToolStripMenuItem sub)
+                ClearItems(sub);
+            item.Dispose();
+        }
+    }
+
+    /// <summary>The periods of "열기" of the tab menu. The first one, today, has no submenu.</summary>
+    private static readonly string[] PeriodNames = ["오늘", "이번 주", "지난 주", "이번 달", "지난 달", "그 이전"];
+
+    /// <summary>
+    /// The index in <see cref="PeriodNames"/> of the first period that has the date. So "이번 달" has the days
+    /// of this month before last week, and "지난 달" those of last month before last week.
+    /// </summary>
+    private static int PeriodOf(DateTime date, DateTime today)
+    {
+        // A date in the future, of a clock that was wrong, counts as today.
+        if (date >= today)
+            return 0;
+
+        DayOfWeek first = System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.FirstDayOfWeek;
+        DateTime week = today.AddDays(-(((int)today.DayOfWeek - (int)first + 7) % 7));
+        if (date >= week)
+            return 1;
+        if (date >= week.AddDays(-7))
+            return 2;
+
+        var month = new DateTime(today.Year, today.Month, 1);
+        if (date >= month)
+            return 3;
+        return date >= month.AddMonths(-1) ? 4 : 5;
+    }
+
+    /// <summary>Adds the items that open the files, in the folder of <paramref name="current"/>, in place of the tab.</summary>
+    private void AddSiblings(ToolStripItemCollection items, IEnumerable<(string Name, DateTime Changed)> files, TabPage tab, string current)
+    {
+        string directory = Path.GetDirectoryName(current)!;
+        string currentName = Path.GetFileName(current);
+        int count = 0;
+        foreach ((string name, _) in files)
+        {
+            if (++count > MaxSiblings)
+                continue;
+
+            string path = Path.Combine(directory, name);
+            var item = new ToolStripMenuItem(name.Replace("&", "&&"), null, (_, _) => OpenInTab(tab, path))
+            {
+                // The file of the tab itself is shown, marked.
+                Checked = name.Equals(currentName, StringComparison.OrdinalIgnoreCase),
+            };
+            item.Enabled = !item.Checked;
+            items.Add(item);
+        }
+        if (count > MaxSiblings)
+            items.Add(new ToolStripMenuItem($"(외 {count - MaxSiblings:N0}개)") { Enabled = false });
     }
 
     /// <summary>Asks for a file and opens it in place of the tab.</summary>
