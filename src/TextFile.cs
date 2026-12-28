@@ -103,8 +103,20 @@ internal static class TextFile
 
     public static string DisplayName(Encoding encoding) => encoding switch
     {
-        UTF8Encoding => encoding.GetPreamble().Length > 0 ? "UTF-8 BOM" : "UTF-8",
-        UnicodeEncoding => encoding.CodePage == 1201 ? "UTF-16 BE" : "UTF-16 LE",
-        _ => $"ANSI ({encoding.CodePage})",
+        UTF8Encoding => encoding.GetPreamble().Length > 0 ? "UTF-8 (with signature)" : "UTF-8",
+        UnicodeEncoding => encoding.CodePage == 1201 ? "UTF-16 (BE)" : "UTF-16 (LE)",
+        _ => "ANSI",
     };
+
+    /// <summary>
+    /// The encodings that a document can be saved with, by the names of <see cref="DisplayName"/>.
+    /// UTF-16 is written with its byte order mark, without which it would not be read as text again.
+    /// </summary>
+    public static IReadOnlyList<Encoding> Choices =>
+    [
+        AnsiEncoding, DefaultEncoding, new UTF8Encoding(true), new UnicodeEncoding(false, true), new UnicodeEncoding(true, true),
+    ];
+
+    /// <summary>Whether the encoding has every character of the text, so that it is read back the same.</summary>
+    public static bool CanWrite(string text, Encoding encoding) => encoding.GetString(encoding.GetBytes(text)) == text;
 }

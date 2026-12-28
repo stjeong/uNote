@@ -154,6 +154,7 @@ internal sealed class MainForm : Form
     private readonly ToolStripStatusLabel _modeLabel = new();
     private readonly ToolStripStatusLabel _newLineLabel = new();
     private readonly ContextMenuStrip _newLineMenu = new();
+    private readonly ContextMenuStrip _encodingMenu = new();
     private readonly ToolStripStatusLabel _encodingLabel = new();
     private readonly ContextMenuStrip _tabMenu = new();
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Panel2Collapsed = true };
@@ -256,6 +257,10 @@ internal sealed class MainForm : Form
         _newLineLabel.Click += (_, _) => ShowNewLineMenu();
         _newLineLabel.MouseEnter += (_, _) => _status.Cursor = Cursors.Hand;
         _newLineLabel.MouseLeave += (_, _) => _status.Cursor = Cursors.Default;
+        // The encoding label opens the list of the encodings, for a tab with text.
+        _encodingLabel.Click += (_, _) => ShowEncodingMenu();
+        _encodingLabel.MouseEnter += (_, _) => _status.Cursor = Current is null ? Cursors.Default : Cursors.Hand;
+        _encodingLabel.MouseLeave += (_, _) => _status.Cursor = Cursors.Default;
 
         // "열기" lists the files next to the tab's file that have the same extension.
         var siblings = new ToolStripMenuItem("열기(&O)");
@@ -2459,6 +2464,44 @@ internal sealed class MainForm : Form
         _newLineMenu.Show(_status, new Point(bounds.Left, bounds.Top), ToolStripDropDownDirection.AboveRight);
     }
 
+    /// <summary>Shows the list of the encodings above the encoding label, the one of the document marked.</summary>
+    private void ShowEncodingMenu()
+    {
+        if (Current is not { } page)
+            return;
+
+        _encodingMenu.Items.Clear();
+        string now = TextFile.DisplayName(page.Encoding);
+        foreach (Encoding encoding in TextFile.Choices)
+        {
+            string name = TextFile.DisplayName(encoding);
+            _encodingMenu.Items.Add(new ToolStripMenuItem(name, null, (_, _) => SetEncoding(page, encoding)) { Checked = name == now });
+        }
+        Rectangle bounds = _encodingLabel.Bounds;
+        _encodingMenu.Show(_status, new Point(bounds.Right, bounds.Top), ToolStripDropDownDirection.AboveLeft);
+    }
+
+    /// <summary>Changes the encoding the document is saved with. The text in the editor is the same either way.</summary>
+    private void SetEncoding(DocPage page, Encoding encoding)
+    {
+        if (page.IsDisposed || TextFile.DisplayName(page.Encoding) == TextFile.DisplayName(encoding))
+            return;
+
+        // Saving would fall back to UTF-8 then, so the choice is not taken.
+        if (!TextFile.CanWrite(page.Editor.Text, encoding))
+        {
+            if (page == Current)
+                _messageLabel.Text = $"{TextFile.DisplayName(encoding)}로 나타낼 수 없는 글자가 있어 인코딩을 바꾸지 않았습니다.";
+            return;
+        }
+
+        page.Encoding = encoding;
+        page.Dirty = true;
+        page.UpdateTitle();
+        if (page == Current)
+            UpdateUi();
+    }
+
     /// <summary>Changes the line breaks the document is saved with. The text in the editor is the same either way.</summary>
     private void SetNewLine(DocPage page, string newLine)
     {
@@ -2593,7 +2636,8 @@ internal sealed class MainForm : Form
         _modeLabel.Text = pdf is not null ? "PDF" : pfx is not null ? "PFX" : sqlite is not null ? "SQLite" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
         _newLineLabel.Text = page is null ? "" : (page.NewLine == "\n" ? "LF" : "CRLF") + " ▾";
         _newLineLabel.ToolTipText = page is null ? "" : "줄 바꿈 형식 변경";
-        _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding)
+        _encodingLabel.ToolTipText = page is null ? "" : "저장할 인코딩 변경";
+        _encodingLabel.Text = page is not null ? TextFile.DisplayName(page.Encoding) + " ▾"
             : hex is not null ? $"{hex.View.Length:N0} 바이트"
             : pdf is not null ? $"{pdf.Length:N0} 바이트"
             : sqlite is not null ? $"{sqlite.Length:N0} 바이트"
