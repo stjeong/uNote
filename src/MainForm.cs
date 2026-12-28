@@ -381,7 +381,7 @@ internal sealed class MainForm : Form
         // The editor handles these keys itself, so they are shown but not registered as menu shortcuts.
         ToolStripMenuItem undo = Item("실행 취소(&U)", "Ctrl+Z", () => Current?.Editor.Undo());
         ToolStripMenuItem redo = Item("다시 실행(&R)", "Ctrl+Y", () => Current?.Editor.Redo());
-        ToolStripMenuItem cut = Item("잘라내기(&T)", "Ctrl+X", () => Current?.Editor.Cut());
+        ToolStripMenuItem cut = Item("잘라내기(&T)", "Ctrl+X", () => Current?.Editor.CutOrLine());
         ToolStripMenuItem copy = Item("복사(&C)", "Ctrl+C", () => Current?.Editor.Copy());
         ToolStripMenuItem paste = Item("붙여넣기(&P)", "Ctrl+V", () => Current?.Editor.PastePlain());
         ToolStripMenuItem selectAll = Item("모두 선택(&A)", "Ctrl+A", () => Current?.Editor.SelectAll());
@@ -397,7 +397,9 @@ internal sealed class MainForm : Form
             EditorBox? editor = Current?.Editor;
             undo.Enabled = editor?.CanUndo == true;
             redo.Enabled = editor?.CanRedo == true;
-            cut.Enabled = copy.Enabled = editor?.SelectionLength > 0;
+            // Without a selection the line of the caret is cut.
+            cut.Enabled = editor is { ReadOnly: false };
+            copy.Enabled = editor?.SelectionLength > 0;
             paste.Enabled = editor is not null && Clipboard.ContainsText();
             selectAll.Enabled = editor is not null;
         };

@@ -94,6 +94,7 @@ public sealed class MyExtension : IExtension
 | `Ctrl+S` | 저장 |
 | `Ctrl+Shift+S` | 다른 이름으로 저장 |
 | `Ctrl+W` | 탭 닫기 |
+| `Ctrl+X` | 잘라내기. 선택한 것이 없으면 커서가 있는 줄 전체를 잘라냅니다. |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | 다음 탭, 이전 탭 |
 | `Ctrl+Shift+M` | Markdown 서식 켜기/끄기 |
 | `Ctrl+Shift+P` | Markdown 미리 보기 켜기/끄기 |

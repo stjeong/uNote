@@ -290,6 +290,51 @@ internal sealed class EditorBox : RichTextBox
         return count;
     }
 
+    /// <summary>
+    /// Cuts the selection. Without one, the line that the caret is in is cut, with its line break: it is
+    /// gone from the text and in the clipboard.
+    /// </summary>
+    public void CutOrLine()
+    {
+        if (ReadOnly)
+            return;
+        if (SelectionLength > 0)
+        {
+            Cut();
+            return;
+        }
+
+        // The line as it is in the text, which a line of the screen is only a part of while lines are wrapped.
+        string text = Text;
+        int caret = Math.Min(SelectionStart, text.Length);
+        int start = caret > 0 ? text.LastIndexOf('\n', caret - 1) + 1 : 0;
+        int end = text.IndexOf('\n', caret);
+        string line = text[start..(end < 0 ? text.Length : end)];
+        if (end >= 0)
+            end++;
+        else
+        {
+            // The last line: the line break in front of it goes with it.
+            end = text.Length;
+            if (start > 0 && line.Length > 0)
+                start--;
+        }
+        if (end == start)
+            return;
+
+        try
+        {
+            Clipboard.SetText(line + "\r\n");
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            // Another program holds the clipboard: the line stays where it is.
+            return;
+        }
+        Select(start, end - start);
+        SelectedText = "";
+    }
+
     public void PastePlain()
     {
         if (!ReadOnly && Clipboard.ContainsText())
@@ -671,6 +716,11 @@ internal sealed class EditorBox : RichTextBox
 
         switch (keyData)
         {
+            case Keys.Control | Keys.X:
+            case Keys.Shift | Keys.Delete:
+                CutOrLine();
+                return true;
+
             case Keys.Control | Keys.V:
             case Keys.Shift | Keys.Insert:
                 PastePlain();
