@@ -1742,10 +1742,13 @@ internal sealed partial class HtmlView : Control
             }
         }
 
-        /// <summary>Draws the flowchart that the text describes. False if it is not one.</summary>
+        /// <summary>
+        /// Draws the flowchart that the text describes, or the state diagram, which is laid out as one.
+        /// False if it is neither.
+        /// </summary>
         private bool Diagram(HtmlNode node, string source, int x, int width, Style style)
         {
-            FlowChart? chart = Mermaid.Parse(source);
+            FlowChart? chart = Mermaid.Parse(source) ?? Mermaid.ParseState(source);
             if (chart is null)
                 return false;
 
@@ -1775,7 +1778,7 @@ internal sealed partial class HtmlView : Control
                 if (free || chart.Width <= width || pass == 2 || s <= scale * 0.6f)
                     break;
                 s = Math.Max(scale * 0.6f, s * width / chart.Width * 0.97f);
-                chart = Mermaid.Parse(source)!;
+                chart = (Mermaid.Parse(source) ?? Mermaid.ParseState(source))!;
             }
 
             Start(0);
@@ -1853,6 +1856,22 @@ internal sealed partial class HtmlView : Control
                             new PointF(box.Width / 2f, 0), new PointF(box.Width - 1, box.Height / 2f),
                             new PointF(box.Width / 2f, box.Height - 1), new PointF(0, box.Height / 2f),
                         ];
+                        break;
+                    case FlowShape.Dot:
+                        shape = Add(ShapeKind.Ellipse, box, colors.Edge, colors.Edge);
+                        break;
+                    case FlowShape.DotEnd:
+                    {
+                        shape = Add(ShapeKind.Ellipse, box, Color.Empty, colors.Edge);
+                        Rectangle inner = Rectangle.Inflate(box, -(int)MathF.Round(4 * s), -(int)MathF.Round(4 * s));
+                        Add(ShapeKind.Ellipse, inner, colors.Edge, colors.Edge).Stroke = 1;
+                        break;
+                    }
+                    case FlowShape.Bar:
+                        shape = Add(ShapeKind.Fill, box, colors.Edge);
+                        break;
+                    case FlowShape.Note:
+                        shape = Add(ShapeKind.Frame, box, colors.NoteBack, colors.NoteBorder);
                         break;
                     case FlowShape.Hexagon:
                     {

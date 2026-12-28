@@ -3,7 +3,11 @@ using System.Text.RegularExpressions;
 
 namespace uNote;
 
-internal enum FlowShape { Rect, Round, Stadium, Circle, Diamond, Hexagon }
+/// <summary>
+/// The last four are of a state diagram: the dot of the start, the dot in a ring of the end, the bar of
+/// a fork or join, and a note.
+/// </summary>
+internal enum FlowShape { Rect, Round, Stadium, Circle, Diamond, Hexagon, Dot, DotEnd, Bar, Note }
 
 internal enum FlowLine { Normal, Thick, Dotted, Invisible }
 
@@ -595,6 +599,20 @@ internal static class FlowLayout
                 case FlowShape.Circle:
                     child.Width = child.Height = MathF.Sqrt(width * width + height * height) + 14 * s;
                     break;
+                case FlowShape.Dot:
+                    child.Width = child.Height = 14 * s;
+                    break;
+                case FlowShape.DotEnd:
+                    child.Width = child.Height = 18 * s;
+                    break;
+                case FlowShape.Bar:
+                    // Across the flow.
+                    (child.Width, child.Height) = direction is 'R' or 'L' ? (8 * s, 70 * s) : (70 * s, 8 * s);
+                    break;
+                case FlowShape.Diamond when width <= 0:
+                    // The choice of a state diagram, without a text.
+                    child.Width = child.Height = 28 * s;
+                    break;
                 case FlowShape.Diamond:
                 {
                     float half = height + padY;
@@ -1099,7 +1117,7 @@ internal static class FlowLayout
         float t = node.IsGroup ? 1 / Math.Max(ax, ay) : node.Shape switch
         {
             FlowShape.Diamond => 1 / (ax + ay),
-            FlowShape.Circle => 1 / MathF.Sqrt(ax * ax + ay * ay),
+            FlowShape.Circle or FlowShape.Dot or FlowShape.DotEnd => 1 / MathF.Sqrt(ax * ax + ay * ay),
             _ => 1 / Math.Max(ax, ay),
         };
         t = Math.Min(t, 1);
