@@ -59,6 +59,12 @@ internal sealed partial class HtmlView : Control
     private Shape? _copied;
     private readonly System.Windows.Forms.Timer _copiedTimer = new() { Interval = 1500 };
 
+    /// <summary>The link under the mouse that a tip names the target of, once the mouse has been on it for the time of the timer.</summary>
+    private string? _hoverLink;
+    private bool _tipShown;
+    private readonly System.Windows.Forms.Timer _tipTimer = new() { Interval = 500 };
+    private readonly ToolTip _tip = new() { UseAnimation = false, UseFading = false };
+
     /// <summary>The user scrolled: the text line now at the top edge.</summary>
     public event Action<double>? LineScrolled;
 
@@ -67,6 +73,7 @@ internal sealed partial class HtmlView : Control
 
     public HtmlView()
     {
+        _tipTimer.Tick += (_, _) => ShowTip();
         _copiedTimer.Tick += (_, _) =>
         {
             _copiedTimer.Stop();
@@ -104,6 +111,8 @@ internal sealed partial class HtmlView : Control
         {
             _resizeTimer.Dispose();
             _copiedTimer.Dispose();
+            _tipTimer.Dispose();
+            _tip.Dispose();
             _images.Dispose();
             _fonts.Dispose();
         }
@@ -342,6 +351,7 @@ internal sealed partial class HtmlView : Control
     {
         if (e is HandledMouseEventArgs handled)
             handled.Handled = true;
+        Hover(null);
         if ((ModifierKeys & Keys.Control) != 0)
         {
             Zoom(Math.Sign(e.Delta));
@@ -554,6 +564,7 @@ internal sealed partial class HtmlView : Control
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        Hover(null);
         Focus();
         if (e.Button != MouseButtons.Left)
             return;
@@ -591,7 +602,61 @@ internal sealed partial class HtmlView : Control
             }
             return;
         }
-        Cursor = LinkAt(point) is not null ? Cursors.Hand : FragAt(point) is not null ? Cursors.IBeam : Cursors.Default;
+        string? link = LinkAt(point);
+        Cursor = link is not null ? Cursors.Hand : FragAt(point) is not null ? Cursors.IBeam : Cursors.Default;
+        // No tip while a button is down, and none for what only looks like a link: a summary, a copy button.
+        Hover(e.Button == MouseButtons.None && link is { Length: > 0 } && link[0] != '\0' ? link : null);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        Hover(null);
+    }
+
+    /// <summary>
+    /// The mouse is on the link, or on none (null). On another one than before the tip goes away, and
+    /// the time until the next tip starts again.
+    /// </summary>
+    private void Hover(string? link)
+    {
+        if (link == _hoverLink)
+            return;
+
+        _hoverLink = link;
+        _tipTimer.Stop();
+        if (_tipShown)
+        {
+            _tipShown = false;
+            _tip.Hide(this);
+        }
+        if (link is not null)
+            _tipTimer.Start();
+    }
+
+    /// <summary>Shows where the link under the mouse goes: the full path of a file, or the address as written.</summary>
+    private void ShowTip()
+    {
+        _tipTimer.Stop();
+        if (_hoverLink is not { } link || !IsHandleCreated || !Visible)
+            return;
+
+        Point mouse = PointToClient(MousePosition);
+        if (!ClientRectangle.Contains(mouse) || LinkAt(ToDocument(mouse)) != link)
+        {
+            _hoverLink = null;
+            return;
+        }
+
+        string text = link;
+        if (!link.StartsWith('#') && FileOf(link) is var (path, id))
+            text = id is null ? path : $"{path}#{id}";
+        else if (link.StartsWith('#'))
+            text = Uri.UnescapeDataString(link);
+
+        // Below the mouse pointer.
+        _tipShown = true;
+        _tip.Show(text, this, mouse.X, mouse.Y + 22 * DeviceDpi / 96);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
