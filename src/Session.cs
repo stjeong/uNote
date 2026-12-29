@@ -4,7 +4,8 @@ using System.Text;
 namespace uNote;
 
 /// <summary>A file that was open when a window was closed, and how it was shown.</summary>
-internal sealed record SessionFile(string Path, bool HexDump, bool Markdown, bool PreviewOn, bool PreviewOnly);
+/// <param name="FolderTitle">Whether the tab is named by the folder of the file.</param>
+internal sealed record SessionFile(string Path, bool HexDump, bool Markdown, bool PreviewOn, bool PreviewOnly, bool FolderTitle = false);
 
 /// <summary>
 /// The files of the uNote window that was closed last, kept in a small text file so that the next start
@@ -43,7 +44,7 @@ internal sealed record Session(IReadOnlyList<SessionFile> Files, int Selected, b
 
                 string flags = line[..tab];
                 files.Add(new SessionFile(line[(tab + 1)..], flags.Contains('H'), flags.Contains('M'),
-                    flags.Contains('P'), flags.Contains('O')));
+                    flags.Contains('P'), flags.Contains('O'), flags.Contains('D')));
             }
             return new Session(files, selected, head[1] != "0");
         }
@@ -63,7 +64,7 @@ internal sealed record Session(IReadOnlyList<SessionFile> Files, int Selected, b
             foreach (SessionFile file in Files)
             {
                 string flags = (file.HexDump ? "H" : "") + (file.Markdown ? "M" : "") +
-                               (file.PreviewOn ? "P" : "") + (file.PreviewOnly ? "O" : "");
+                               (file.PreviewOn ? "P" : "") + (file.PreviewOnly ? "O" : "") + (file.FolderTitle ? "D" : "");
                 text.Append(flags.Length == 0 ? "-" : flags).Append('\t').AppendLine(file.Path);
             }
 

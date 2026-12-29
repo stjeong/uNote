@@ -128,7 +128,7 @@ internal sealed class DocPage : TabPage
 
     public void UpdateTitle()
     {
-        Text = (Dirty ? "*" : "") + DisplayName;
+        Text = (Dirty ? "*" : "") + (MainForm.FolderTitleOf(this) ?? DisplayName);
         ToolTipText = FilePath ?? DisplayName;
     }
 }
@@ -309,13 +309,21 @@ internal sealed class MainForm : Form
         var copyPath = new ToolStripMenuItem("Copy Full Path", null, (_, _) => CopyFullPath(_tabs.SelectedTab));
         _tabMenu.Items.Add(copyPath);
         var deleteFile = new ToolStripMenuItem("파일 삭제(&D)", null, (_, _) => DeleteFileOf(_tabs.SelectedTab));
+        var folderTitle = new ToolStripMenuItem("디렉터리 이름으로 보기(&N)", null, (_, _) =>
+        {
+            if (_tabs.SelectedTab is { } tab)
+                SetFolderTitle(tab, !IsFolderTitled(tab));
+        });
         _tabMenu.Opening += (_, _) =>
         {
             FillSiblings(siblings);
-            openFolder.Enabled = copyPath.Enabled = deleteFile.Enabled = PathOf(_tabs.SelectedTab) is not null;
+            openFolder.Enabled = copyPath.Enabled = deleteFile.Enabled = folderTitle.Enabled = PathOf(_tabs.SelectedTab) is not null;
+            folderTitle.Checked = _tabs.SelectedTab is { } tab && IsFolderTitled(tab);
         };
         _tabMenu.Items.Add("닫기(&C)", null, (_, _) => CloseTab(_tabs.SelectedTab));
         _tabMenu.Items.Add(deleteFile);
+        _tabMenu.Items.Add(new ToolStripSeparator());
+        _tabMenu.Items.Add(folderTitle);
         if (dockTo is not null)
         {
             _tabMenu.Items.Add(new ToolStripSeparator());
@@ -1114,6 +1122,8 @@ internal sealed class MainForm : Form
     /// <summary>Shows the tab's text the way the session had it: Markdown formatting and the preview.</summary>
     private static void ApplyView(TabPage tab, SessionFile file)
     {
+        if (file.FolderTitle)
+            SetFolderTitle(tab, true);
         if (tab is not DocPage page)
             return;
 
@@ -1138,7 +1148,7 @@ internal sealed class MainForm : Form
             DocPage? page = tab as DocPage;
             bool previewOn = page is { PreviewOn: true, HasPreview: true };
             files.Add(new SessionFile(path, tab is HexPage { ByRequest: true }, page?.Editor.MarkdownMode == true,
-                previewOn, previewOn && page!.PreviewOnly));
+                previewOn, previewOn && page!.PreviewOnly, IsFolderTitled(tab)));
         }
         new Session(files, selected, _wordWrap).Save();
     }
@@ -1293,6 +1303,33 @@ internal sealed class MainForm : Form
 
     /// <summary>Most files listed under "열기" of the tab menu, and under each period of it.</summary>
     private const int MaxSiblings = 100;
+
+    /// <summary>What a tab carries (in Tag) that is named by the folder of its file, and not by the file.</summary>
+    private static readonly object FolderTitleMark = new();
+
+    private static bool IsFolderTitled(TabPage tab) => tab.Tag == FolderTitleMark;
+
+    /// <summary>
+    /// The name of the folder that the file of the tab is in, if the tab is to be named by it. Null if
+    /// it is named by its file, or has none.
+    /// </summary>
+    public static string? FolderTitleOf(TabPage tab)
+    {
+        if (!IsFolderTitled(tab) || PathOf(tab) is not { } path || Path.GetDirectoryName(path) is not { Length: > 0 } folder)
+            return null;
+        // A drive has no name of its own: it is shown as it is written, "C:\".
+        return Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) is { Length: > 0 } name ? name : folder;
+    }
+
+    /// <summary>Names the tab by the folder of its file, or by the file again.</summary>
+    private static void SetFolderTitle(TabPage tab, bool on)
+    {
+        tab.Tag = on ? FolderTitleMark : null;
+        if (tab is DocPage page)
+            page.UpdateTitle();
+        else if (PathOf(tab) is { } path)
+            tab.Text = FolderTitleOf(tab) ?? Path.GetFileName(path);
+    }
 
     private static string? PathOf(TabPage? tab) => tab switch
     {
