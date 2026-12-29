@@ -27,7 +27,7 @@ internal static class Program
         Extensions.Load();
 #if !DEBUG
         // Not from a build for debugging, which would put itself in the place of the installed program.
-        FileAssociation.Register();
+        FileAssociation.Refresh();
 #endif
         // DeskInfo is told that this program runs once its window is known: see MainForm.WndProc.
         try

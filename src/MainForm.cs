@@ -437,7 +437,8 @@ internal sealed class MainForm : Form
             selectAll.Enabled = editor is not null;
         };
 
-        // These stay enabled for every file: a disabled item would let its shortcut through to the editor.
+        // Enabled only for the files they are for. A disabled item would let its shortcut through to the
+        // editor, so the keys are taken before the menu sees them (ProcessCmdKey).
         _markdownItem = Item("Markdown 서식(&M)", Keys.Control | Keys.Shift | Keys.M, ToggleMarkdown);
         _previewItem = Item("미리 보기(&P)", Keys.Control | Keys.Shift | Keys.P, TogglePreview);
         _wordWrapItem = Item("자동 줄 바꿈(&W)", Keys.None, ToggleWordWrap);
@@ -470,7 +471,10 @@ internal sealed class MainForm : Form
         FillExtensions(extensions);
         extensions.DropDownOpening += (_, _) => FillExtensions(extensions);
 
-        _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, extensions, help });
+        var tools = new ToolStripMenuItem("도구(&T)");
+        tools.DropDownItems.Add(Item("설정(&S)...", Keys.None, ShowSettings));
+
+        _menu.Items.AddRange(new ToolStripItem[] { file, edit, view, tools, extensions, help });
     }
 
     private static ToolStripMenuItem Item(string text, Keys shortcut, Action action)
@@ -1230,6 +1234,18 @@ internal sealed class MainForm : Form
         // The keys of extension commands come first: an extension may take a key that the program uses.
         if (RunExtensionKey(keyData))
             return true;
+
+        // The menu does not run a disabled item: these say in the status bar why there is nothing to do.
+        if (keyData == _markdownItem.ShortcutKeys && !_markdownItem.Enabled)
+        {
+            ToggleMarkdown();
+            return true;
+        }
+        if (keyData == _previewItem.ShortcutKeys && !_previewItem.Enabled)
+        {
+            TogglePreview();
+            return true;
+        }
 
         // Keys of a preview that stands alone, pressed while the focus is not inside it. With the editor
         // in view these keys belong to the editor.
@@ -2652,6 +2668,19 @@ internal sealed class MainForm : Form
             window.UpdateUi();
     }
 
+    /// <summary>Shows the settings, and registers the program for text files or takes that back, as chosen there.</summary>
+    private void ShowSettings()
+    {
+        using var dialog = new SettingsForm();
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Associate == FileAssociation.IsRegistered)
+            return;
+
+        if (dialog.Associate ? FileAssociation.Register() : FileAssociation.Unregister())
+            _messageLabel.Text = dialog.Associate ? "연결 프로그램으로 등록했습니다." : "연결 프로그램 등록을 해제했습니다.";
+        else
+            ShowError("연결 프로그램 등록을 바꿀 수 없습니다. 레지스트리에 쓸 수 없습니다.");
+    }
+
     /// <summary>Asks for the fonts of the editors, and applies them in every window of this process.</summary>
     private void ChooseFont()
     {
@@ -2727,6 +2756,8 @@ internal sealed class MainForm : Form
         string? name = page?.DisplayName ?? hex?.DisplayName ?? pdf?.DisplayName ?? sqlite?.DisplayName ?? pfx?.DisplayName;
         Text = name is null ? AppTitle : $"{name} - {AppTitle}";
         _markdownItem.Checked = page?.Editor.MarkdownMode == true;
+        _markdownItem.Enabled = page is { IsMarkdownFile: true };
+        _previewItem.Enabled = page is { HasPreview: true };
         _hexItem.Checked = hex is { IsPe: false };
         _messageLabel.Text = "";
         _modeLabel.Text = pdf is not null ? "PDF" : pfx is not null ? "PFX" : sqlite is not null ? "SQLite" : hex is not null ? (hex.IsPe ? "PE" : "Hex") : page?.Editor.MarkdownMode == true ? "Markdown 서식" : "텍스트";
