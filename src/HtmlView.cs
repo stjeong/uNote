@@ -1747,12 +1747,12 @@ internal sealed partial class HtmlView : Control
                 int width = 0;
                 for (int at = 0; at < line.Length;)
                 {
-                    bool cjk = IsCjk(line[at]);
+                    int face = view._fonts.FaceOf(line[at], style.Mono);
                     int from = at++;
-                    while (at < line.Length && (line[at] == ' ' || IsCjk(line[at]) == cjk))
+                    while (at < line.Length && (line[at] == ' ' || view._fonts.FaceOf(line[at], style.Mono) == face))
                         at++;
                     string part = line[from..at];
-                    GdiFont font = view.FontOf(style, cjk, s);
+                    GdiFont font = view.FontOf(style, face, s);
                     int partWidth = view._fonts.Extents(font, part)[^1];
                     runs.Add((part, font, partWidth));
                     width += partWidth;
@@ -2038,7 +2038,7 @@ internal sealed partial class HtmlView : Control
                 else if (number >= 0)
                 {
                     string label = number + ".";
-                    GdiFont font = view.FontOf(style, cjk: false, scale);
+                    GdiFont font = view.FontOf(style, FontCache.BaseFace, scale);
                     int[] sums = view._fonts.Extents(font, label);
                     Sink.Frags.Add(new Frag
                     {
@@ -2592,18 +2592,21 @@ internal sealed partial class HtmlView : Control
             }
         }
 
-        /// <summary>Adds text, in pieces by the font it needs: Hangul and Chinese characters have their own.</summary>
+        /// <summary>
+        /// Adds text, in pieces by the font it needs: Hangul and Chinese characters have their own, and so
+        /// has a sign that the font of the text does not have.
+        /// </summary>
         private void AddText(string text, Style style, List<Item> items)
         {
             for (int at = 0; at < text.Length;)
             {
-                bool cjk = IsCjk(text[at]);
+                int face = view._fonts.FaceOf(text[at], style.Mono);
                 int from = at++;
                 // A blank stays with what is before it.
-                while (at < text.Length && (text[at] == ' ' || IsCjk(text[at]) == cjk))
+                while (at < text.Length && (text[at] == ' ' || view._fonts.FaceOf(text[at], style.Mono) == face))
                     at++;
                 string part = from == 0 && at == text.Length ? text : text[from..at];
-                GdiFont font = view.FontOf(style, cjk, scale);
+                GdiFont font = view.FontOf(style, face, scale);
                 items.Add(new Item { Kind = ItemKind.Text, Text = part, Style = style, Font = font, Sums = view._fonts.Extents(font, part) });
             }
         }
@@ -2656,13 +2659,13 @@ internal sealed partial class HtmlView : Control
         }
 
         /// <summary>Hangul, Chinese characters and kana: a line may be broken between them, and they need their own font.</summary>
-        private static bool IsCjk(char c) =>
+        internal static bool IsCjk(char c) =>
             c >= 0x1100 && (c <= 0x11FF || (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xA960 && c <= 0xA97F) ||
                             (c >= 0xAC00 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF));
     }
 
-    private GdiFont FontOf(Style style, bool cjk, float scale) =>
-        _fonts.Get(style.Mono, cjk, Math.Max(1, (int)MathF.Round(style.Size * scale)), style.Weight, style.Italic, style.Underline, style.Strike);
+    private GdiFont FontOf(Style style, int face, float scale) =>
+        _fonts.Get(style.Mono, face, Math.Max(1, (int)MathF.Round(style.Size * scale)), style.Weight, style.Italic, style.Underline, style.Strike);
 
     // ---------------------------------------------------------------- fonts
 
@@ -2677,22 +2680,78 @@ internal sealed partial class HtmlView : Control
     private sealed class FontCache : IDisposable
     {
         private readonly nint _dc = CreateCompatibleDC(0);
-        private readonly Dictionary<(bool, bool, int, int, bool, bool, bool), GdiFont> _fonts = [];
+        private readonly Dictionary<(bool, int, int, int, bool, bool, bool), GdiFont> _fonts = [];
+
+        /// <summary>The font of the text itself: Segoe UI, or Consolas for code.</summary>
+        public const int BaseFace = 0;
+        /// <summary>The font of Hangul and Chinese characters, and the fonts for signs that the others do not have.</summary>
+        private const int CjkFace = 1;
+        private static readonly string[] OtherFaces = ["Malgun Gothic", "Segoe UI Symbol", "Segoe UI", "Segoe UI Emoji"];
+        /// <summary>The fonts that are asked whether they have a character: by their names, in one size.</summary>
+        private readonly Dictionary<string, nint> _probes = [];
+        private readonly Dictionary<(char, bool), int> _faces = [];
+
+        /// <summary>
+        /// Which font shows the character: that of the text, that of Hangul, or, for a sign that the font
+        /// of the text does not have, the first of the other fonts that has it.
+        /// </summary>
+        public int FaceOf(char c, bool mono)
+        {
+            // Nearly all of a text: no font is asked.
+            if (c < 0x1100)
+                return BaseFace;
+            if (Engine.IsCjk(c))
+                return CjkFace;
+            // The halves of a character beyond the first plane cannot be asked for one by one.
+            if (char.IsSurrogate(c))
+                return BaseFace;
+            if (_faces.TryGetValue((c, mono), out int face))
+                return face;
+
+            face = BaseFace;
+            if (!Has(mono ? "Consolas" : "Segoe UI", c))
+            {
+                for (int i = 0; i < OtherFaces.Length; i++)
+                {
+                    if (Has(OtherFaces[i], c))
+                    {
+                        face = CjkFace + i;
+                        break;
+                    }
+                }
+            }
+            _faces[(c, mono)] = face;
+            return face;
+        }
+
+        private bool Has(string faceName, char c)
+        {
+            if (!_probes.TryGetValue(faceName, out nint probe))
+            {
+                probe = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1 /* DEFAULT_CHARSET */, 0, 0, 0, 0, faceName);
+                _probes[faceName] = probe;
+            }
+            nint before = SelectObject(_dc, probe);
+            ushort[] glyph = new ushort[1];
+            GetGlyphIndicesW(_dc, c.ToString(), 1, glyph, 1 /* GGI_MARK_NONEXISTING_GLYPHS */);
+            SelectObject(_dc, before);
+            return glyph[0] != 0xFFFF;
+        }
         private readonly nint _stock;
 
         public FontCache() => _stock = GetStockObject(13 /* SYSTEM_FONT */);
 
         public int Count => _fonts.Count;
 
-        public GdiFont Get(bool mono, bool cjk, int pixels, int weight, bool italic, bool underline, bool strike)
+        public GdiFont Get(bool mono, int face, int pixels, int weight, bool italic, bool underline, bool strike)
         {
-            var key = (mono, cjk, pixels, weight, italic, underline, strike);
+            var key = (mono, face, pixels, weight, italic, underline, strike);
             if (_fonts.TryGetValue(key, out GdiFont? font))
                 return font;
 
-            string face = cjk ? "Malgun Gothic" : mono ? "Consolas" : "Segoe UI";
+            string name = face != BaseFace ? OtherFaces[face - CjkFace] : mono ? "Consolas" : "Segoe UI";
             nint handle = CreateFontW(-pixels, 0, 0, 0, weight, italic ? 1u : 0, underline ? 1u : 0, strike ? 1u : 0,
-                1 /* DEFAULT_CHARSET */, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, face);
+                1 /* DEFAULT_CHARSET */, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, name);
             SelectObject(_dc, handle);
             int[] metrics = new int[20];
             GetTextMetricsW(_dc, metrics);
@@ -2735,6 +2794,9 @@ internal sealed partial class HtmlView : Control
         public void Dispose()
         {
             Clear();
+            foreach (nint probe in _probes.Values)
+                DeleteObject(probe);
+            _probes.Clear();
             DeleteDC(_dc);
         }
     }
@@ -2950,6 +3012,9 @@ internal sealed partial class HtmlView : Control
 
     [DllImport("gdi32.dll")]
     private static extern bool GetTextMetricsW(nint dc, [Out] int[] metrics);
+
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint GetGlyphIndicesW(nint dc, string text, int count, [Out] ushort[] glyphs, uint flags);
 
     [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
     private static extern bool GetTextExtentExPointW(nint dc, string text, int count, int maxExtent, nint fit, [Out] int[] widths, out SIZE size);
