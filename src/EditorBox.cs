@@ -55,6 +55,41 @@ internal sealed class EditorBox : RichTextBox
         }
     }
 
+    private int _zoomPercent = 100;
+
+    /// <summary>How large the text is shown, in percent of its size.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public int ZoomPercent
+    {
+        get => _zoomPercent;
+        set
+        {
+            _zoomPercent = Math.Clamp(value, MinZoom, MaxZoom);
+            EnsureZoom();
+        }
+    }
+
+    public const int MinZoom = 20, MaxZoom = 500;
+
+    /// <summary>The wheel was turned with Ctrl held down: 1 to make the text larger, -1 smaller.</summary>
+    public event Action<int>? ZoomWheel;
+
+    /// <summary>
+    /// Sets the zoom of the control if it is another one than asked for: the control goes back to the
+    /// normal size by itself when its text is replaced.
+    /// </summary>
+    private void EnsureZoom()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        SendMessage(Handle, EM_GETZOOM, out IntPtr numerator, out IntPtr denominator);
+        // 0/0 is the normal size.
+        long now = denominator == 0 ? 100 : (long)numerator * 100 / denominator;
+        if (now != _zoomPercent)
+            SendMessage(Handle, EM_SETZOOM, _zoomPercent, 100);
+    }
+
     /// <summary>Replaces the whole text without marking it as edited. Line breaks must be '\n'.</summary>
     public void LoadText(string text)
     {
@@ -475,6 +510,14 @@ internal sealed class EditorBox : RichTextBox
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WM_MOUSEWHEEL && ((long)m.WParam & MK_CONTROL) != 0)
+        {
+            // Not zoomed by the control itself, in steps of its own: the window does it, and shows the size.
+            int delta = (short)(((long)m.WParam >> 16) & 0xFFFF);
+            if (delta != 0)
+                ZoomWheel?.Invoke(Math.Sign(delta));
+            return;
+        }
         if (m.Msg == WM_PAINT && _marked is not null && IsHandleCreated)
         {
             // What is about to be painted: the marks are drawn only there. Elsewhere they are on the
@@ -591,6 +634,7 @@ internal sealed class EditorBox : RichTextBox
     {
         base.OnTextChanged(e);
         TextVersion++;
+        EnsureZoom();
         if (_quiet > 0)
             return;
 
@@ -621,6 +665,8 @@ internal sealed class EditorBox : RichTextBox
         // The rich edit control registers itself as a drop target and would refuse files. Without
         // that, a drop goes on to the nearest parent that accepts it: the main form opens the files.
         RevokeDragDrop(Handle);
+
+        EnsureZoom();
 
         // A new window has lost all character formatting.
         if (_markdownMode)
@@ -850,6 +896,13 @@ internal sealed class EditorBox : RichTextBox
     #region Native
 
     private const int WM_SETREDRAW = 0x000B;
+    private const int WM_MOUSEWHEEL = 0x020A;
+    private const int MK_CONTROL = 0x0008;
+    private const int EM_GETZOOM = 0x0400 + 224;
+    private const int EM_SETZOOM = 0x0400 + 225;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, out IntPtr wParam, out IntPtr lParam);
     private const int WM_USER = 0x0400;
     private const int EM_EXGETSEL = WM_USER + 52;
     private const int EM_EXSETSEL = WM_USER + 55;

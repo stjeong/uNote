@@ -78,26 +78,16 @@ internal sealed class PreviewPanel : Panel
     /// </summary>
     public event Func<Keys, bool>? ShortcutPressed;
 
-    /// <summary>
-    /// Makes everything in the preview larger (1) or smaller (-1) by a step, or sets the normal size (0).
-    /// </summary>
-    public void Zoom(int direction)
+    /// <summary>Shows everything in the preview in the size of the percentage: 100 is the normal size.</summary>
+    public void SetZoom(int percent)
     {
-        if (_web is null)
-        {
-            _view.Zoom(direction);
-            return;
-        }
-
-        float factor = direction == 0 ? 1 : _webZoom * (direction > 0 ? ZoomStep : 1 / ZoomStep);
-        // Steps that end close to the normal size land on it exactly.
-        if (Math.Abs(factor - 1) < 0.02f)
-            factor = 1;
-        _webZoom = Math.Clamp(factor, 0.3f, 5);
-        _web.SetZoom(_webZoom);
+        _webZoom = percent / 100f;
+        _view.SetZoom(percent / 100.0);
+        _web?.SetZoom(_webZoom);
     }
 
-    private const float ZoomStep = 1.1f;
+    /// <summary>The wheel was turned over the preview with Ctrl held down: 1 to make it larger, -1 smaller.</summary>
+    public event Action<int>? ZoomWheel;
 
     /// <summary>
     /// Selects the next or previous place where the text is in what the preview shows, and scrolls to it.
@@ -129,6 +119,7 @@ internal sealed class PreviewPanel : Panel
         _view.LineScrolled += line => LineScrolled?.Invoke(line);
         _view.ShortcutPressed += keys => ShortcutPressed?.Invoke(keys) == true;
         _view.FileLinkClicked += (path, id) => FileLinkClicked?.Invoke(path, id);
+        _view.ZoomWheel += direction => ZoomWheel?.Invoke(direction);
         Controls.Add(_view);
     }
 
@@ -150,7 +141,6 @@ internal sealed class PreviewPanel : Panel
 
         _web = null;
         _webHtml = _webBase = null;
-        _webZoom = 1;
         Controls.Remove(web);
         web.Dispose();
     }
@@ -193,7 +183,11 @@ internal sealed class PreviewPanel : Panel
         // An HTML file.
         _view.Visible = false;
         _view.Clear();
-        _web ??= CreateWeb();
+        if (_web is null)
+        {
+            _web = CreateWeb();
+            _web.SetZoom(_webZoom);
+        }
         _web.SetTheme(Theme.Dark, Theme.Pick(Color.White, Color.FromArgb(30, 30, 30)),
             Theme.Pick(Color.FromArgb(0x1f, 0x23, 0x28), Color.FromArgb(0xd6, 0xd9, 0xdd)));
 

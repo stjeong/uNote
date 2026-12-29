@@ -27,7 +27,7 @@ internal sealed partial class HtmlView
                 Size = 14f, Weight = 400, Italic = false, Mono = false, Underline = false, Strike = false,
                 Color = colors.Text, Back = Color.Empty, Href = null, Shift = 0,
             };
-            bool free = width >= Huge / 2;
+            bool free = width >= Huge / 2 || !view.FitDiagrams;
             float s = scale;
             (float Width, float Height, Action<int, int> Draw) made;
             for (int pass = 0; ; pass++)

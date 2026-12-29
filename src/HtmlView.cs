@@ -64,6 +64,8 @@ internal sealed partial class HtmlView : Control
     private bool _tipShown;
     private readonly System.Windows.Forms.Timer _tipTimer = new() { Interval = 500 };
     private readonly ToolTip _tip = new() { UseAnimation = false, UseFading = false };
+    /// <summary>Set when the right button is let go, for the menu that opens then.</summary>
+    private bool _menuByMouse;
 
     /// <summary>The user scrolled: the text line now at the top edge.</summary>
     public event Action<double>? LineScrolled;
@@ -101,7 +103,30 @@ internal sealed partial class HtmlView : Control
         var menu = new ContextMenuStrip();
         ToolStripItem copy = menu.Items.Add("복사(&C)", null, (_, _) => CopySelection());
         menu.Items.Add("모두 선택(&A)", null, (_, _) => SelectAll());
-        menu.Opening += (_, _) => copy.Enabled = HasSelection;
+        // For a diagram under the mouse.
+        DiagramTag? diagram = null;
+        var separator = new ToolStripSeparator();
+        var savePng = new ToolStripMenuItem("PNG 파일로 저장(&S)...", null, (_, _) =>
+        {
+            if (diagram is not null)
+                SaveDiagram(diagram);
+        });
+        var showLarge = new ToolStripMenuItem("큰 그림으로 보기(&L)", null, (_, _) =>
+        {
+            if (diagram is not null)
+                ShowDiagramLarge(diagram);
+        });
+        menu.Items.AddRange([separator, savePng, showLarge]);
+        menu.Opening += (_, _) =>
+        {
+            copy.Enabled = HasSelection;
+            Point mouse = PointToClient(MousePosition);
+            // Opened by the keyboard, the menu is not for what the mouse happens to be over.
+            diagram = ClientRectangle.Contains(mouse) && _menuByMouse ? DiagramAt(ToDocument(mouse)) : null;
+            _menuByMouse = false;
+            separator.Visible = savePng.Visible = diagram is not null;
+            showLarge.Visible = diagram is not null && OffersLargeDiagram;
+        };
         ContextMenuStrip = menu;
     }
 
@@ -161,18 +186,18 @@ internal sealed partial class HtmlView : Control
         Invalidate();
     }
 
-    /// <summary>Makes everything larger (1) or smaller (-1) by a step, or sets the normal size (0).</summary>
-    public void Zoom(int direction)
+    /// <summary>Shows everything in the size of the factor: 1 is the normal size.</summary>
+    public void SetZoom(double factor)
     {
-        double factor = direction == 0 ? 1 : _zoom * (direction > 0 ? 1.1 : 1 / 1.1);
-        if (Math.Abs(factor - 1) < 0.02)
-            factor = 1;
-        factor = Math.Clamp(factor, 0.3, 5);
+        factor = Math.Clamp(factor, 0.2, 5);
         if (factor == _zoom)
             return;
         _zoom = factor;
         Relayout(keepPlace: true);
     }
+
+    /// <summary>The wheel was turned with Ctrl held down: 1 to make everything larger, -1 smaller.</summary>
+    public event Action<int>? ZoomWheel;
 
     private int ViewWidth => Math.Max(0, ClientSize.Width - _vbar.Width);
 
@@ -354,7 +379,8 @@ internal sealed partial class HtmlView : Control
         Hover(null);
         if ((ModifierKeys & Keys.Control) != 0)
         {
-            Zoom(Math.Sign(e.Delta));
+            if (e.Delta != 0)
+                ZoomWheel?.Invoke(Math.Sign(e.Delta));
             return;
         }
         int step = (int)(e.Delta / 120.0 * Math.Max(1, SystemInformation.MouseWheelScrollLines) * 34 * _scale);
@@ -661,6 +687,8 @@ internal sealed partial class HtmlView : Control
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        // The menu opens after this, when the right button was let go.
+        _menuByMouse = e.Button == MouseButtons.Right;
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left || !_selecting)
             return;
@@ -866,14 +894,21 @@ internal sealed partial class HtmlView : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        Graphics g = e.Graphics;
-        g.Clear(BackColor);
-        if (_frags.Count == 0 && _shapes.Count == 0)
-            return;
-
         int ox = -ScrollLeft, oy = -ScrollTop;
         Rectangle clip = e.ClipRectangle;
         clip.Offset(-ox, -oy);
+        PaintDocument(e.Graphics, clip, ox, oy);
+    }
+
+    /// <summary>
+    /// Draws the part of the document inside <paramref name="clip"/>, moved by the offsets: on the screen,
+    /// or into a picture.
+    /// </summary>
+    private void PaintDocument(Graphics g, Rectangle clip, int ox, int oy)
+    {
+        g.Clear(BackColor);
+        if (_frags.Count == 0 && _shapes.Count == 0)
+            return;
 
         foreach (Shape shape in _shapes)
         {
@@ -1171,6 +1206,8 @@ internal sealed partial class HtmlView : Control
     private sealed class Frag
     {
         public int X, Y, Width;
+        /// <summary>The diagram that the piece is a text of.</summary>
+        public DiagramTag? Diagram;
         public string Text = "";
         public GdiFont Font = null!;
         public Color Color, Back;
@@ -1192,6 +1229,8 @@ internal sealed partial class HtmlView : Control
         public string? Href;
         /// <summary>Of a copy button: the text it copies.</summary>
         public string? Text;
+        /// <summary>The diagram that the shape is a part of.</summary>
+        public DiagramTag? Diagram;
 
         // For the shapes of a diagram.
         /// <summary>The corners of a polygon or the way of a line, counted from the corner of the rectangle.</summary>
@@ -1445,8 +1484,17 @@ internal sealed partial class HtmlView : Control
             string? tag = node.Tag;
             if (tag is "div" or "pre" && DiagramSource(node) is { } source)
             {
+                int shapes = Sink.Shapes.Count, frags = Sink.Frags.Count;
                 if (Diagram(node, source, x, width, style) || Sequence(node, source, x, width, style))
+                {
+                    // All that was put out belongs to the diagram, which the commands of its menu go by.
+                    var diagram = new DiagramTag(source);
+                    for (int i = shapes; i < Sink.Shapes.Count; i++)
+                        Sink.Shapes[i].Diagram = diagram;
+                    for (int i = frags; i < Sink.Frags.Count; i++)
+                        Sink.Frags[i].Diagram = diagram;
                     return;
+                }
                 // A diagram this view cannot draw is shown as its text.
                 tag = "pre";
             }
@@ -1751,13 +1799,18 @@ internal sealed partial class HtmlView : Control
             FlowChart? chart = Mermaid.Parse(source) ?? Mermaid.ParseState(source);
             if (chart is null)
                 return false;
+            return Diagram(node, source, chart, x, width, style);
+        }
+
+        private bool Diagram(HtmlNode node, string source, FlowChart chart, int x, int width, Style style)
+        {
 
             Style look = style with
             {
                 Size = 14f, Weight = 400, Italic = false, Mono = false, Underline = false, Strike = false,
                 Color = colors.Text, Back = Color.Empty, Href = null, Shift = 0,
             };
-            bool free = width >= Huge / 2;
+            bool free = width >= Huge / 2 || !view.FitDiagrams;
             float s = scale;
             for (int pass = 0; ; pass++)
             {

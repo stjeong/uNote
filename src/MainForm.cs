@@ -155,6 +155,11 @@ internal sealed class MainForm : Form
     private readonly ToolStripStatusLabel _newLineLabel = new();
     private readonly ContextMenuStrip _newLineMenu = new();
     private readonly ContextMenuStrip _encodingMenu = new();
+    /// <summary>The size that the editors and the preview of this window show their text in, in percent.</summary>
+    private int _zoom = 100;
+    private readonly ToolStripComboBox _zoomBox = new() { AutoSize = false, DropDownStyle = ComboBoxStyle.DropDown, MaxLength = 5 };
+    /// <summary>Set while the text of the zoom box is written by the program.</summary>
+    private bool _settingZoomText;
     private readonly ToolStripStatusLabel _encodingLabel = new();
     private readonly ContextMenuStrip _tabMenu = new();
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Panel2Collapsed = true };
@@ -243,8 +248,36 @@ internal sealed class MainForm : Form
 
         _status.Items.AddRange(new ToolStripItem[]
         {
-            _messageLabel, _newVersionLabel, _positionLabel, _fontLabel, _modeLabel, _newLineLabel, _encodingLabel,
+            _messageLabel, _newVersionLabel, _positionLabel, _fontLabel, _modeLabel, _newLineLabel, _encodingLabel, _zoomBox,
         });
+        foreach (int percent in new[] { 100, 125, 150, 175, 200 })
+            _zoomBox.Items.Add($"{percent}%");
+        _zoomBox.ToolTipText = "확대/축소 (Ctrl+마우스 휠)";
+        _zoomBox.Margin = new Padding(4, 1, 2, 1);
+        SizeZoomBox();
+        ShowZoom();
+        _zoomBox.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_settingZoomText)
+                TakeZoomText(toEditor: true);
+        };
+        _zoomBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.Handled = e.SuppressKeyPress = true;
+                TakeZoomText(toEditor: true);
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                e.Handled = e.SuppressKeyPress = true;
+                ShowZoom();
+                FocusContentLater();
+            }
+        };
+        _zoomBox.LostFocus += (_, _) => TakeZoomText(toEditor: false);
+        DpiChanged += (_, _) => SizeZoomBox();
+        _preview.ZoomWheel += StepZoom;
         _newVersionLabel.Click += (_, _) => CheckForUpdate();
         ColorNewVersionLabel();
         foreach (ToolStripStatusLabel label in new[] { _positionLabel, _fontLabel, _modeLabel, _newLineLabel, _encodingLabel })
@@ -711,6 +744,7 @@ internal sealed class MainForm : Form
         main._floats.Add(window);
         if (window._wordWrap != _wordWrap)
             window.ToggleWordWrap();
+        window.SetZoom(_zoom);
 
         Release(page);
         window.Adopt(page);
@@ -776,6 +810,7 @@ internal sealed class MainForm : Form
         main._floats.Add(window);
         if (window._wordWrap != _wordWrap)
             window.ToggleWordWrap();
+        window.SetZoom(_zoom);
         if (tab is DocPage { HasPreview: true } document && Current is { PreviewOn: true } from)
             (document.PreviewOn, document.PreviewOnly) = (true, from.PreviewOnly);
         window.Adopt(tab);
@@ -832,7 +867,10 @@ internal sealed class MainForm : Form
     private void Adopt(TabPage page)
     {
         if (page is DocPage document)
+        {
             document.Editor.SetWordWrap(_wordWrap);
+            document.Editor.ZoomPercent = _zoom;
+        }
         _tabs.TabPages.Add(page);
         _tabs.SelectedTab = page;
         // Before the window is shown there is nothing to update yet: that is done when it is shown.
@@ -1547,6 +1585,9 @@ internal sealed class MainForm : Form
     {
         var page = new DocPage();
         page.Editor.SetWordWrap(_wordWrap);
+        page.Editor.ZoomPercent = _zoom;
+        // The tab may be in another window by then.
+        page.Editor.ZoomWheel += direction => (page.FindForm() as MainForm)?.StepZoom(direction);
         page.Editor.Edited += (_, _) =>
         {
             if (!page.Dirty)
@@ -2260,13 +2301,13 @@ internal sealed class MainForm : Form
                 BeginInvoke(_preview.FocusView);
                 break;
             case Keys.Control | Keys.OemMinus or Keys.Control | Keys.Subtract:
-                _preview.Zoom(-1);
+                StepZoom(-1);
                 break;
             case Keys.Control | Keys.D0 or Keys.Control | Keys.NumPad0:
-                _preview.Zoom(0);
+                StepZoom(0);
                 break;
             default:
-                _preview.Zoom(1);
+                StepZoom(1);
                 break;
         }
     }
@@ -2465,6 +2506,59 @@ internal sealed class MainForm : Form
         Rectangle bounds = _newLineLabel.Bounds;
         _newLineMenu.Show(_status, new Point(bounds.Left, bounds.Top), ToolStripDropDownDirection.AboveRight);
     }
+
+    /// <summary>
+    /// Shows the text of the editors and the preview of this window in the size of the percentage, and
+    /// names it in the zoom box of the status bar.
+    /// </summary>
+    private void SetZoom(int percent)
+    {
+        _zoom = Math.Clamp(percent, EditorBox.MinZoom, EditorBox.MaxZoom);
+        foreach (DocPage page in Pages)
+            page.Editor.ZoomPercent = _zoom;
+        _preview.SetZoom(_zoom);
+        ShowZoom();
+    }
+
+    /// <summary>One step larger (1) or smaller (-1), to the next tenth of the percentage, or the normal size (0).</summary>
+    private void StepZoom(int direction) =>
+        SetZoom(direction == 0 ? 100 : direction > 0 ? (_zoom / 10 + 1) * 10 : (_zoom + 9) / 10 * 10 - 10);
+
+    private void ShowZoom()
+    {
+        _settingZoomText = true;
+        try
+        {
+            _zoomBox.Text = $"{_zoom}%";
+        }
+        finally
+        {
+            _settingZoomText = false;
+        }
+    }
+
+    /// <summary>
+    /// Takes the percentage that the zoom box names, typed or chosen from its list. What is not a number
+    /// is put back to the size as it is.
+    /// </summary>
+    private void TakeZoomText(bool toEditor)
+    {
+        if (_settingZoomText)
+            return;
+
+        string text = _zoomBox.Text.Replace("%", "").Trim();
+        if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.CurrentCulture, out double percent) &&
+            percent is > 0 and < 100_000)
+            SetZoom((int)Math.Round(percent));
+        else
+            ShowZoom();
+        // Not from within the event of the box, which would write its own text after this.
+        BeginInvoke(ShowZoom);
+        if (toEditor)
+            FocusContentLater();
+    }
+
+    private void SizeZoomBox() => _zoomBox.Size = new Size(64 * DeviceDpi / 96, _zoomBox.Height);
 
     /// <summary>Shows the list of the encodings above the encoding label, the one of the document marked.</summary>
     private void ShowEncodingMenu()
