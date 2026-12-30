@@ -16,6 +16,8 @@ internal static class Remote
     public const int Query = 0x754E0001;
     /// <summary>Asks a window to open the file in a tab and come to the front. No file: only to come to the front.</summary>
     public const int Open = 0x754E0002;
+    /// <summary>Asks a window for another window of its process, with the files named, one in a line. No file: an empty window.</summary>
+    public const int NewWindow = 0x754E0003;
 
     private const string Property = "uNote.Window";
     private const int MainWindow = 1;
@@ -117,6 +119,57 @@ internal static class Remote
         return all;
     }
 
+    /// <summary>
+    /// Asks a uNote that is already running, from the same program file, for another window with the
+    /// files. Returns false if none runs, or none answered: this process is then the one that runs.
+    /// </summary>
+    public static bool TryNewWindow(IReadOnlyList<string> files)
+    {
+        string? program = Environment.ProcessPath;
+        if (program is null)
+            return false;
+
+        // Main windows of other processes, from the front of the screen to the back.
+        var windows = new List<nint>();
+        var same = new Dictionary<uint, bool>();
+        uint self = (uint)Environment.ProcessId;
+        EnumWindows((window, _) =>
+        {
+            if (IsWindowVisible(window) && GetProp(window, Property) == MainWindow)
+            {
+                GetWindowThreadProcessId(window, out uint process);
+                if (process != self)
+                {
+                    // Another copy of the program, such as a build for debugging, is left to itself.
+                    if (!same.TryGetValue(process, out bool ours))
+                        same[process] = ours = string.Equals(PathOf(process), program, StringComparison.OrdinalIgnoreCase);
+                    if (ours)
+                        windows.Add(window);
+                }
+            }
+            return true;
+        }, 0);
+        if (windows.Count == 0)
+            return false;
+
+        AllowSetForegroundWindow(-1);
+        return windows.Any(window => Send(window, NewWindow, string.Join('\n', files)));
+    }
+
+    private static string? PathOf(uint process)
+    {
+        try
+        {
+            using var other = System.Diagnostics.Process.GetProcessById((int)process);
+            return other.MainModule?.FileName;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            // Gone meanwhile, or not to be looked into.
+            return null;
+        }
+    }
+
     private static bool Send(nint window, int command, string text)
     {
         byte[] bytes = Encoding.Unicode.GetBytes(text);
@@ -143,7 +196,7 @@ internal static class Remote
 
         COPYDATASTRUCT data = Marshal.PtrToStructure<COPYDATASTRUCT>(lParam);
         int command = (int)data.dwData;
-        if (command is not (Query or Open) || data.cbData < 0 || data.cbData % 2 != 0 || data.cbData > 0x10000)
+        if (command is not (Query or Open or NewWindow) || data.cbData < 0 || data.cbData % 2 != 0 || data.cbData > 0x10000)
             return null;
 
         string path = data.cbData == 0 || data.lpData == 0 ? "" : Marshal.PtrToStringUni(data.lpData, data.cbData / 2);

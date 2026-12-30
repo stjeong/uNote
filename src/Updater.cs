@@ -202,6 +202,8 @@ internal static class Updater
     public static void Restart(string programFolder, IEnumerable<string> files)
     {
         var start = new ProcessStartInfo(Path.Combine(programFolder, ExeName)) { UseShellExecute = false };
+        // Not to be handed to this process, which still runs when the new one starts.
+        start.ArgumentList.Add(Program.RestartArgument);
         foreach (string file in files)
             start.ArgumentList.Add(file);
         try

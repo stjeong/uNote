@@ -142,7 +142,7 @@ internal sealed class MainForm : Form
     private static readonly string AppTitle = $"{AppName} {AboutForm.Version}";
 
     /// <summary>Command line argument of a window that is to start empty, without the last session.</summary>
-    private const string NewWindowArgument = "--new";
+    public const string NewWindowArgument = "--new";
     private readonly string[] _startupFiles;
     private readonly bool _restoreSession;
     private readonly ClosableTabControl _tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
@@ -203,6 +203,18 @@ internal sealed class MainForm : Form
 
     /// <summary>The main window, if this is a window that a tab was dragged out into. Null in the main window.</summary>
     private readonly MainForm? _mainWindow;
+    /// <summary>Whether this is a window of its own, and not one that a tab was dragged out into.</summary>
+    public bool IsRoot => _mainWindow is null;
+
+    /// <summary>
+    /// The first of the windows of their own: the one that does what is done once for the whole program,
+    /// such as following the theme of DeskInfo.
+    /// </summary>
+    private bool IsPrimary => Application.OpenForms.OfType<MainForm>().FirstOrDefault(window => window.IsRoot) == this;
+
+    /// <summary>Where a window that was opened from another one comes up. Null: where the last window was closed.</summary>
+    private Rectangle? _startBounds;
+
     /// <summary>In the main window: the windows that tabs were dragged out into.</summary>
     private readonly List<MainForm> _floats = [];
     private const string DockText = "Docking to Main Window";
@@ -693,6 +705,13 @@ internal sealed class MainForm : Form
     /// </summary>
     private bool AnswerRemote(int command, string path)
     {
+        if (command == Remote.NewWindow)
+        {
+            string[] files = path.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            // After the answer has been given: the other process waits for it.
+            BeginInvoke(() => OpenRootWindow(files));
+            return true;
+        }
         if (command == Remote.Query)
         {
             foreach (MainForm window in Application.OpenForms.OfType<MainForm>())
@@ -734,7 +753,7 @@ internal sealed class MainForm : Form
         {
             // DeskInfo sends it to every window: the main window acts on it, for all of them. Not from
             // within the message, as the windows are made again when the theme changes.
-            if (_mainWindow is null)
+            if (IsRoot && IsPrimary)
             {
                 // lParam: the window of DeskInfo, which is then told that this program runs.
                 DeskInfo.SetWindow(m.LParam);
@@ -963,6 +982,14 @@ internal sealed class MainForm : Form
         // A window that a tab was dragged out into is placed by the window it came from.
         if (_mainWindow is not null)
             return;
+
+        if (_startBounds is { } start)
+        {
+            Location = start.Location;
+            ApplyMinimumSize();
+            Size = new Size(Math.Max(start.Width, MinimumSize.Width), Math.Max(start.Height, MinimumSize.Height));
+            return;
+        }
 
         if (WindowPlacement.Load() is not { } saved)
             return;
@@ -1697,20 +1724,29 @@ internal sealed class MainForm : Form
         return page;
     }
 
-    /// <summary>Starts another uNote window, as a separate process.</summary>
-    private void NewWindow()
+    /// <summary>Opens another uNote window, in this process, with an empty tab.</summary>
+    private void NewWindow() => OpenRootWindow([]);
+
+    /// <summary>
+    /// Opens another window of its own in this process, with the files, or with an empty tab. It comes up
+    /// as large as this one, a little to the right of and below it, and in front.
+    /// </summary>
+    private void OpenRootWindow(string[] files)
     {
-        try
-        {
-            if (Environment.ProcessPath is not { } program)
-                throw new IOException("실행 파일의 경로를 알 수 없습니다.");
-            using var process = System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(program) { UseShellExecute = false, ArgumentList = { NewWindowArgument } });
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
-        {
-            ShowError($"새 창을 열 수 없습니다.\n\n{ex.Message}");
-        }
+        var window = new MainForm(files.Length == 0 ? [NewWindowArgument] : files);
+
+        Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        int step = 32 * DeviceDpi / 96;
+        bounds.Offset(step, step);
+        // Not out of the screen: back to its corner.
+        Rectangle area = Screen.FromRectangle(bounds).WorkingArea;
+        if (bounds.Right > area.Right || bounds.Bottom > area.Bottom)
+            bounds.Location = new Point(area.Left + step, area.Top + step);
+        window._startBounds = bounds;
+        window.StartPosition = FormStartPosition.Manual;
+
+        window.Show();
+        Remote.BringToFront(window.Handle);
     }
 
     private void OpenWithDialog()
@@ -2252,17 +2288,22 @@ internal sealed class MainForm : Form
                 return;
             }
 
-            // The tabs that were dragged out are asked about and opened again with the others.
-            DockAllFloats();
-            if (!ConfirmSaveAll())
+            // The tabs that were dragged out are asked about and opened again with the others, and so
+            // are those of the other windows: the program ends with all of them.
+            List<MainForm> roots = Application.OpenForms.OfType<MainForm>().Where(window => window.IsRoot).ToList();
+            foreach (MainForm root in roots)
             {
-                _messageLabel.Text = "업데이트를 취소했습니다.";
-                return;
+                root.DockAllFloats();
+                if (!root.ConfirmSaveAll())
+                {
+                    _messageLabel.Text = "업데이트를 취소했습니다.";
+                    return;
+                }
             }
 
             // The new process opens the files that are open now.
             var openFiles = new List<string>();
-            foreach (TabPage tab in _tabs.TabPages)
+            foreach (TabPage tab in roots.SelectMany(root => root._tabs.TabPages.Cast<TabPage>()))
             {
                 string? path = tab switch
                 {
@@ -2281,7 +2322,12 @@ internal sealed class MainForm : Form
             // Saved before the new program starts, which reads from it how each file was shown.
             SaveSession();
             Updater.Restart(AppContext.BaseDirectory, openFiles);
-            _closingForUpdate = true;
+            foreach (MainForm root in roots)
+            {
+                root._closingForUpdate = true;
+                if (root != this)
+                    root.Close();
+            }
             Close();
         }
         catch (OperationCanceledException)
