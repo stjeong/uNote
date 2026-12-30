@@ -1174,8 +1174,15 @@ internal sealed class MainForm : Form
     /// <summary>Keeps the files of the tabs, and how each is shown, for the next start.</summary>
     private void SaveSession()
     {
+        List<SessionFile> files = SessionFiles(out int selected);
+        new Session(files, selected, _wordWrap).Save();
+    }
+
+    /// <summary>The files of the tabs, with how each is shown, and which of them is that of the selected tab (-1: none).</summary>
+    private List<SessionFile> SessionFiles(out int selected)
+    {
         var files = new List<SessionFile>();
-        int selected = -1;
+        selected = -1;
         foreach (TabPage tab in _tabs.TabPages)
         {
             if (PathOf(tab) is not { } path)
@@ -1188,7 +1195,7 @@ internal sealed class MainForm : Form
             files.Add(new SessionFile(path, tab is HexPage { ByRequest: true }, page?.Editor.MarkdownMode == true,
                 previewOn, previewOn && page!.PreviewOnly, IsFolderTitled(tab), IsHighlighted(tab)));
         }
-        new Session(files, selected, _wordWrap).Save();
+        return files;
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -1731,17 +1738,26 @@ internal sealed class MainForm : Form
     /// Opens another window of its own in this process, with the files, or with an empty tab. It comes up
     /// as large as this one, a little to the right of and below it, and in front.
     /// </summary>
-    private void OpenRootWindow(string[] files)
+    /// <param name="at">Where the window is to come up, if enough of that is on a screen.</param>
+    internal void OpenRootWindow(string[] files, Rectangle? at = null)
     {
         var window = new MainForm(files.Length == 0 ? [NewWindowArgument] : files);
 
-        Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        int step = 32 * DeviceDpi / 96;
-        bounds.Offset(step, step);
-        // Not out of the screen: back to its corner.
-        Rectangle area = Screen.FromRectangle(bounds).WorkingArea;
-        if (bounds.Right > area.Right || bounds.Bottom > area.Bottom)
-            bounds.Location = new Point(area.Left + step, area.Top + step);
+        Rectangle bounds;
+        if (at is { } asked && Screen.AllScreens.Any(screen => Rectangle.Intersect(screen.WorkingArea, asked) is { Width: >= 100, Height: >= 50 }))
+        {
+            bounds = asked;
+        }
+        else
+        {
+            bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            int step = 32 * DeviceDpi / 96;
+            bounds.Offset(step, step);
+            // Not out of the screen: back to its corner.
+            Rectangle area = Screen.FromRectangle(bounds).WorkingArea;
+            if (bounds.Right > area.Right || bounds.Bottom > area.Bottom)
+                bounds.Location = new Point(area.Left + step, area.Top + step);
+        }
         window._startBounds = bounds;
         window.StartPosition = FormStartPosition.Manual;
 
@@ -2301,34 +2317,43 @@ internal sealed class MainForm : Form
                 }
             }
 
-            // The new process opens the files that are open now.
-            var openFiles = new List<string>();
-            foreach (TabPage tab in roots.SelectMany(root => root._tabs.TabPages.Cast<TabPage>()))
+            // The new process opens the files that are open now, those of each window in a window of
+            // their own. This window comes first, if it has files: the first window of the new process
+            // comes up where the window that is closed last was.
+            var groups = new List<(MainForm Window, List<SessionFile> Files, int Selected)>();
+            foreach (MainForm root in roots.OrderBy(root => root == this ? 0 : 1))
             {
-                string? path = tab switch
+                List<SessionFile> files = root.SessionFiles(out int selected);
+                if (files.Count > 0)
+                    groups.Add((root, files, selected));
+            }
+            var arguments = new List<string>();
+            for (int i = 0; i < groups.Count; i++)
+            {
+                if (i > 0)
                 {
-                    DocPage page => page.FilePath,
-                    HexPage hex => hex.FilePath,
-                    PdfPage pdf => pdf.FilePath,
-                    SqlitePage sqlite => sqlite.FilePath,
-                    PfxPage pfx => pfx.FilePath,
-                    _ => null,
-                };
-                if (path is not null)
-                    openFiles.Add(path);
+                    MainForm window = groups[i].Window;
+                    Rectangle bounds = window.WindowState == FormWindowState.Normal ? window.Bounds : window.RestoreBounds;
+                    arguments.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"{Program.WindowArgument}={bounds.X},{bounds.Y},{bounds.Width},{bounds.Height}"));
+                }
+                arguments.AddRange(groups[i].Files.Select(one => one.Path));
             }
 
             Updater.ApplyZip(file, AppContext.BaseDirectory);
-            // Saved before the new program starts, which reads from it how each file was shown.
-            SaveSession();
-            Updater.Restart(AppContext.BaseDirectory, openFiles);
+            // Saved before the new program starts, which reads from it how each file was shown: the
+            // files of all the windows, as any of the new windows may look for its own there.
+            new Session(groups.SelectMany(group => group.Files).ToList(), groups.Count > 0 ? groups[0].Selected : -1, _wordWrap).Save();
+            Updater.Restart(AppContext.BaseDirectory, arguments);
+            MainForm last = groups.Count > 0 ? groups[0].Window : this;
+            foreach (MainForm root in roots)
+                root._closingForUpdate = true;
             foreach (MainForm root in roots)
             {
-                root._closingForUpdate = true;
-                if (root != this)
+                if (root != last)
                     root.Close();
             }
-            Close();
+            last.Close();
         }
         catch (OperationCanceledException)
         {
