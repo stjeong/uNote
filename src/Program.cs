@@ -42,7 +42,8 @@ internal static class Program
         {
             // The program runs once: started again, it opens another window in the process that runs
             // already, with the files that were named, and this process ends.
-            string[] files = args.Where(argument => argument != MainForm.NewWindowArgument).Select(ToFullPath).ToArray();
+            // Without files, the new window shows the last session again, as this process would have.
+            string[] files = args.Select(argument => argument == MainForm.NewWindowArgument ? argument : ToFullPath(argument)).ToArray();
             if (Remote.TryNewWindow(files))
                 return;
         }
@@ -64,7 +65,17 @@ internal static class Program
         try
         {
             var main = new MainForm(args);
-            if (restartWindows.Count > 0)
+            if (args.Length == 0 && Session.LoadOthers() is { Count: > 0 } others)
+            {
+                // The program was ended with several windows open: the others come up again too.
+                main.Shown += (_, _) =>
+                {
+                    foreach (Session other in others)
+                        main.OpenRootWindow([], other.Bounds, other);
+                    main.Activate();
+                };
+            }
+            else if (restartWindows.Count > 0)
             {
                 main.Shown += (_, _) =>
                 {

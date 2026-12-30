@@ -212,6 +212,15 @@ internal sealed class MainForm : Form
     /// </summary>
     private bool IsPrimary => Application.OpenForms.OfType<MainForm>().FirstOrDefault(window => window.IsRoot) == this;
 
+    /// <summary>Whether a tab of this window has shown a file.</summary>
+    private bool _hadFile;
+
+    /// <summary>Set when the program is ended: the windows were asked about and remembered already.</summary>
+    private bool _exiting;
+
+    /// <summary>The tabs that this window shows again, of a window that was open when the program was ended.</summary>
+    private Session? _ownSession;
+
     /// <summary>Where a window that was opened from another one comes up. Null: where the last window was closed.</summary>
     private Rectangle? _startBounds;
 
@@ -438,7 +447,7 @@ internal sealed class MainForm : Form
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(Item("탭 닫기(&C)", Keys.Control | Keys.W, () => CloseTab(_tabs.SelectedTab)));
         file.DropDownItems.Add(new ToolStripSeparator());
-        file.DropDownItems.Add(Item("끝내기(&X)", Keys.None, Close));
+        file.DropDownItems.Add(Item("끝내기(&X)", Keys.None, ExitProgram));
 
         // The editor handles these keys itself, so they are shown but not registered as menu shortcuts.
         ToolStripMenuItem undo = Item("실행 취소(&U)", "Ctrl+Z", () => Current?.Editor.Undo());
@@ -1105,7 +1114,7 @@ internal sealed class MainForm : Form
             return;
         }
 
-        Session? session = Session.Load();
+        Session? session = _ownSession ?? Session.Load();
         if (session is not null && session.WordWrap != _wordWrap)
             ToggleWordWrap();
         if (_restoreSession && session is not null)
@@ -1144,7 +1153,12 @@ internal sealed class MainForm : Form
         {
             SessionFile file = session.Files[i];
             // A file that is gone is left out without a message.
-            if (!File.Exists(file.Path) || OpenFile(file.Path, file.HexDump, remember: false) is not { } tab)
+            if (!File.Exists(file.Path))
+                continue;
+            // Nor a file that another window shows: a file is open once.
+            if (Application.OpenForms.OfType<MainForm>().Any(window => window != this && window.FindTab(file.Path) is not null))
+                continue;
+            if (OpenFile(file.Path, file.HexDump, remember: false) is not { } tab)
                 continue;
 
             ApplyView(tab, file);
@@ -1241,7 +1255,7 @@ internal sealed class MainForm : Form
             DockAllFloats();
 
         // Before an update restarts the program, the unsaved changes have already been asked about.
-        if (!_closingForUpdate && !ConfirmSaveAll())
+        if (!_closingForUpdate && !_exiting && !ConfirmSaveAll())
             e.Cancel = true;
 
         base.OnFormClosing(e);
@@ -1261,13 +1275,70 @@ internal sealed class MainForm : Form
             return;
         }
 
-        // A maximized or minimized window is remembered with the bounds it goes back to.
-        // A full screen window is remembered as it was before.
-        Rectangle bounds = _fullScreen ? _boundsBefore : WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        bool maximized = (_fullScreen ? _stateBefore : WindowState) == FormWindowState.Maximized;
+        // When the program is ended, all its windows have been remembered already.
+        if (_exiting)
+        {
+            base.OnFormClosed(e);
+            return;
+        }
+
+        Placement(out Rectangle bounds, out bool maximized);
+        new WindowPlacement(bounds, maximized).Save();
+        // A window that never had a file leaves the tabs of the window closed before it to be shown again.
+        if (_hadFile || _tabs.TabPages.Cast<TabPage>().Any(tab => PathOf(tab) is not null))
+        {
+            SaveSession();
+            // The next start shows this window alone.
+            Session.ClearOthers();
+        }
+        base.OnFormClosed(e);
+    }
+
+    /// <summary>
+    /// Where the window is, for the next start. A maximized or minimized window is remembered with the
+    /// bounds it goes back to; a full screen window as it was before.
+    /// </summary>
+    private void Placement(out Rectangle bounds, out bool maximized)
+    {
+        bounds = _fullScreen ? _boundsBefore : WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        maximized = (_fullScreen ? _stateBefore : WindowState) == FormWindowState.Maximized;
+    }
+
+    /// <summary>
+    /// Ends the program: closes all its windows, after asking about what is unsaved in any of them. The
+    /// windows with files are remembered, each with its tabs and its place, and come up again at the next start.
+    /// </summary>
+    private void ExitProgram()
+    {
+        // This window first: it is the first one of the next start.
+        List<MainForm> roots = Application.OpenForms.OfType<MainForm>()
+            .Where(window => window.IsRoot && !window.IsDisposed).OrderBy(window => window == this ? 0 : 1).ToList();
+        foreach (MainForm root in roots)
+        {
+            root.DockAllFloats();
+            if (!root.ConfirmSaveAll())
+                return;
+        }
+
+        Placement(out Rectangle bounds, out bool maximized);
         new WindowPlacement(bounds, maximized).Save();
         SaveSession();
-        base.OnFormClosed(e);
+        Session.ClearOthers();
+        int number = 1;
+        foreach (MainForm root in roots.Skip(1))
+        {
+            List<SessionFile> files = root.SessionFiles(out int selected);
+            if (files.Count == 0)
+                continue;
+            root.Placement(out Rectangle place, out bool large);
+            new Session(files, selected, root._wordWrap, place, large).Save(number++);
+        }
+
+        foreach (MainForm root in roots)
+            root._exiting = true;
+        foreach (MainForm root in roots.Skip(1))
+            root.Close();
+        Close();
     }
 
     /// <summary>Asks about every tab with unsaved changes. Returns false if the user cancelled.</summary>
@@ -1732,16 +1803,18 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Opens another uNote window, in this process, with an empty tab.</summary>
-    private void NewWindow() => OpenRootWindow([]);
+    private void NewWindow() => OpenRootWindow([NewWindowArgument]);
 
     /// <summary>
-    /// Opens another window of its own in this process, with the files, or with an empty tab. It comes up
-    /// as large as this one, a little to the right of and below it, and in front.
+    /// Opens another window of its own in this process: with the files, with an empty tab for
+    /// <see cref="NewWindowArgument"/>, or with the tabs of the window that was closed last if nothing is
+    /// named. It comes up as large as this one, a little to the right of and below it, and in front.
     /// </summary>
     /// <param name="at">Where the window is to come up, if enough of that is on a screen.</param>
-    internal void OpenRootWindow(string[] files, Rectangle? at = null)
+    /// <param name="session">The tabs for the window to show again, in place of those of the window closed last.</param>
+    internal void OpenRootWindow(string[] files, Rectangle? at = null, Session? session = null)
     {
-        var window = new MainForm(files.Length == 0 ? [NewWindowArgument] : files);
+        var window = new MainForm(files) { _ownSession = session };
 
         Rectangle bounds;
         if (at is { } asked && Screen.AllScreens.Any(screen => Rectangle.Intersect(screen.WorkingArea, asked) is { Width: >= 100, Height: >= 50 }))
@@ -1762,6 +1835,8 @@ internal sealed class MainForm : Form
         window.StartPosition = FormStartPosition.Manual;
 
         window.Show();
+        if (session is { Maximized: true })
+            window.WindowState = FormWindowState.Maximized;
         Remote.BringToFront(window.Handle);
     }
 
@@ -2888,6 +2963,8 @@ internal sealed class MainForm : Form
 
     private void UpdateUi()
     {
+        if (_tabs.SelectedTab is { } shown && PathOf(shown) is not null)
+            _hadFile = true;
         DocPage? page = Current;
         HexPage? hex = _tabs.SelectedTab as HexPage;
         PdfPage? pdf = _tabs.SelectedTab as PdfPage;
