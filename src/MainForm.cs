@@ -1131,6 +1131,8 @@ internal sealed class MainForm : Form
                 {
                     _tabs.SelectedTab = tab;
                     ToggleHexDump();
+                    if (_tabs.SelectedTab is { } dump && dump != tab)
+                        ApplyView(dump, saved);
                 }
                 else
                 {
@@ -1459,6 +1461,15 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>Names the tab by the folder of its file, or by the file again.</summary>
+    /// <summary>Gives a tab that takes the place of another its name by the folder and its highlight.</summary>
+    private static void CarryMarks(TabPage from, TabPage to)
+    {
+        if (IsHighlighted(from))
+            MarksOf(to).Highlight = true;
+        if (IsFolderTitled(from))
+            SetFolderTitle(to, true);
+    }
+
     private static void SetFolderTitle(TabPage tab, bool on)
     {
         MarksOf(tab).FolderTitle = on;
@@ -1733,6 +1744,7 @@ internal sealed class MainForm : Form
         if (tab is DocPage { PreviewOn: true, HasPreview: true } before && replacement is DocPage { HasPreview: true } after)
             (after.PreviewOn, after.PreviewOnly) = (true, before.PreviewOnly);
 
+        CarryMarks(tab, replacement);
         _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(tab), replacement);
         _tabs.SelectedTab = replacement;
         _tabs.TabPages.Remove(tab);
@@ -2115,6 +2127,7 @@ internal sealed class MainForm : Form
             return;
         }
 
+        CarryMarks(tab, replacement);
         _tabs.TabPages.Insert(_tabs.TabPages.IndexOf(tab), replacement);
         _tabs.SelectedTab = replacement;
         _tabs.TabPages.Remove(tab);
