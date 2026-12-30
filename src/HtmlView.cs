@@ -64,8 +64,8 @@ internal sealed partial class HtmlView : Control
     private bool _tipShown;
     private readonly System.Windows.Forms.Timer _tipTimer = new() { Interval = 500 };
     private readonly ToolTip _tip = new() { UseAnimation = false, UseFading = false };
-    /// <summary>Set when the right button is let go, for the menu that opens then.</summary>
-    private bool _menuByMouse;
+    /// <summary>Where the mouse asked for the menu that is about to open. Null if the keyboard did.</summary>
+    private Point? _menuPlace;
 
     /// <summary>The user scrolled: the text line now at the top edge.</summary>
     public event Action<double>? LineScrolled;
@@ -135,14 +135,13 @@ internal sealed partial class HtmlView : Control
         menu.Opening += (_, _) =>
         {
             copy.Enabled = HasSelection;
-            Point mouse = PointToClient(MousePosition);
             // Opened by the keyboard, the menu is not for what the mouse happens to be over.
-            bool atMouse = ClientRectangle.Contains(mouse) && _menuByMouse;
-            diagram = atMouse ? DiagramAt(ToDocument(mouse)) : null;
-            menuLink = atMouse ? RealLinkAt(ToDocument(mouse)) : null;
+            Point? place = _menuPlace is { } at && ClientRectangle.Contains(at) ? ToDocument(at) : null;
+            _menuPlace = null;
+            diagram = place is { } here ? DiagramAt(here) : null;
+            menuLink = place is { } there ? RealLinkAt(there) : null;
             copyLink.Visible = menuLink is not null;
             Hover(null);
-            _menuByMouse = false;
             separator.Visible = savePng.Visible = diagram is not null;
             showLarge.Visible = diagram is not null && OffersLargeDiagram;
         };
@@ -709,10 +708,20 @@ internal sealed partial class HtmlView : Control
     /// <summary>The link at the place of the document, if it is one that goes somewhere: not a summary or a copy button.</summary>
     private string? RealLinkAt(Point point) => LinkAt(point) is { Length: > 0 } link && link[0] != '\0' ? link : null;
 
+    protected override void WndProc(ref Message m)
+    {
+        // The menu opens from this message, which comes before the event of the button that was let go.
+        // From the keyboard it comes without a place: -1.
+        if (m.Msg == 0x007B /* WM_CONTEXTMENU */)
+        {
+            long place = (long)m.LParam;
+            _menuPlace = place == -1 ? null : PointToClient(new Point((short)(place & 0xFFFF), (short)((place >> 16) & 0xFFFF)));
+        }
+        base.WndProc(ref m);
+    }
+
     protected override void OnMouseUp(MouseEventArgs e)
     {
-        // The menu opens after this, when the right button was let go.
-        _menuByMouse = e.Button == MouseButtons.Right;
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left || !_selecting)
             return;

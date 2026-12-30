@@ -3,6 +3,15 @@ using System.Drawing.Drawing2D;
 
 namespace uNote;
 
+/// <summary>How a tab is shown in the strip. A tab carries it in its Tag.</summary>
+internal sealed class TabMarks
+{
+    /// <summary>Named by the folder of its file, and not by the file.</summary>
+    public bool FolderTitle;
+    /// <summary>Stands out by its color.</summary>
+    public bool Highlight;
+}
+
 /// <summary>
 /// A tab control that shows a close button ("x") next to the title of every tab, and lets a tab be
 /// dragged along the strip to another position, or away from the strip to be taken out.
@@ -92,7 +101,34 @@ internal sealed class ClosableTabControl : TabControl
             using Graphics graphics = CreateGraphics();
             if (Theme.Dark)
                 DrawDarkTabs(graphics);
+            else
+                DrawHighlights(graphics);
             DrawButtons(graphics);
+        }
+    }
+
+    /// <summary>
+    /// In the light theme: the tabs that are to stand out are painted over, inside the frame that the
+    /// control has drawn around them.
+    /// </summary>
+    private void DrawHighlights(Graphics graphics)
+    {
+        int buttonSpace = Scaled(ButtonSize) + Scaled(ButtonGap);
+        for (int i = 0; i < TabCount; i++)
+        {
+            if (TabPages[i].Tag is not TabMarks { Highlight: true })
+                continue;
+
+            Rectangle rect = GetTabRect(i);
+            bool current = i == SelectedIndex;
+            var inside = Rectangle.FromLTRB(rect.Left + Scaled(2), rect.Top + Scaled(2), rect.Right - Scaled(2), rect.Bottom - (current ? 0 : Scaled(1)));
+            using (var back = new SolidBrush(current ? Color.FromArgb(255, 193, 7) : Color.FromArgb(255, 224, 130)))
+                graphics.FillRectangle(back, inside);
+
+            var text = new Rectangle(rect.Left + Scaled(2), rect.Top, rect.Width - buttonSpace - Scaled(4), rect.Height);
+            TextRenderer.DrawText(graphics, TabPages[i].Text, Font, text, Color.Black,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
 
@@ -118,18 +154,22 @@ internal sealed class ClosableTabControl : TabControl
         using var selected = new SolidBrush(Color.FromArgb(72, 72, 72));
         using var other = new SolidBrush(Color.FromArgb(45, 45, 45));
         using var accent = new SolidBrush(Color.FromArgb(96, 165, 250));
+        // The tabs that are to stand out.
+        using var marked = new SolidBrush(Color.FromArgb(255, 193, 7));
+        using var markedOther = new SolidBrush(Color.FromArgb(190, 140, 0));
         int buttonSpace = Scaled(ButtonSize) + Scaled(ButtonGap);
         for (int i = 0; i < TabCount; i++)
         {
             Rectangle rect = GetTabRect(i);
             bool current = i == SelectedIndex;
-            graphics.FillRectangle(current ? selected : other, rect.Left, rect.Top, rect.Width - 1, rect.Height);
+            bool highlight = TabPages[i].Tag is TabMarks { Highlight: true };
+            graphics.FillRectangle(highlight ? (current ? marked : markedOther) : current ? selected : other, rect.Left, rect.Top, rect.Width - 1, rect.Height);
             if (current)
                 graphics.FillRectangle(accent, rect.Left, rect.Top, rect.Width - 1, Scaled(2));
 
             var text = new Rectangle(rect.Left + Scaled(2), rect.Top, rect.Width - buttonSpace - Scaled(4), rect.Height);
             TextRenderer.DrawText(graphics, TabPages[i].Text, Font, text,
-                current ? Color.White : Color.FromArgb(200, 200, 200),
+                highlight ? Color.Black : current ? Color.White : Color.FromArgb(200, 200, 200),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }

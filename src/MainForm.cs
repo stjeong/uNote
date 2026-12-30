@@ -324,6 +324,15 @@ internal sealed class MainForm : Form
         _tabMenu.Items.Add(deleteFile);
         _tabMenu.Items.Add(new ToolStripSeparator());
         _tabMenu.Items.Add(folderTitle);
+        // The key is taken in ProcessCmdKey: the menu of the tabs is not one that keys are looked up in.
+        var highlight = new ToolStripMenuItem("강조(&E)", null, (_, _) =>
+        {
+            if (_tabs.SelectedTab is { } tab)
+                SetHighlight(tab, !IsHighlighted(tab));
+        })
+        { ShortcutKeyDisplayString = "Ctrl+Shift+T" };
+        _tabMenu.Opening += (_, _) => highlight.Checked = _tabs.SelectedTab is { } tab && IsHighlighted(tab);
+        _tabMenu.Items.Add(highlight);
         if (dockTo is not null)
         {
             _tabMenu.Items.Add(new ToolStripSeparator());
@@ -1124,6 +1133,8 @@ internal sealed class MainForm : Form
     {
         if (file.FolderTitle)
             SetFolderTitle(tab, true);
+        if (file.Highlight)
+            MarksOf(tab).Highlight = true;
         if (tab is not DocPage page)
             return;
 
@@ -1148,7 +1159,7 @@ internal sealed class MainForm : Form
             DocPage? page = tab as DocPage;
             bool previewOn = page is { PreviewOn: true, HasPreview: true };
             files.Add(new SessionFile(path, tab is HexPage { ByRequest: true }, page?.Editor.MarkdownMode == true,
-                previewOn, previewOn && page!.PreviewOnly, IsFolderTitled(tab)));
+                previewOn, previewOn && page!.PreviewOnly, IsFolderTitled(tab), IsHighlighted(tab)));
         }
         new Session(files, selected, _wordWrap).Save();
     }
@@ -1245,6 +1256,13 @@ internal sealed class MainForm : Form
         if (RunExtensionKey(keyData))
             return true;
 
+        if (keyData == (Keys.Control | Keys.Shift | Keys.T))
+        {
+            if (_tabs.SelectedTab is { } tab)
+                SetHighlight(tab, !IsHighlighted(tab));
+            return true;
+        }
+
         // The menu does not run a disabled item: these say in the status bar why there is nothing to do.
         if (keyData == _markdownItem.ShortcutKeys && !_markdownItem.Enabled)
         {
@@ -1304,10 +1322,24 @@ internal sealed class MainForm : Form
     /// <summary>Most files listed under "열기" of the tab menu, and under each period of it.</summary>
     private const int MaxSiblings = 100;
 
-    /// <summary>What a tab carries (in Tag) that is named by the folder of its file, and not by the file.</summary>
-    private static readonly object FolderTitleMark = new();
+    private static bool IsFolderTitled(TabPage tab) => tab.Tag is TabMarks { FolderTitle: true };
 
-    private static bool IsFolderTitled(TabPage tab) => tab.Tag == FolderTitleMark;
+    private static bool IsHighlighted(TabPage tab) => tab.Tag is TabMarks { Highlight: true };
+
+    /// <summary>What the tab carries (in Tag) about how it is shown in the strip.</summary>
+    private static TabMarks MarksOf(TabPage tab)
+    {
+        if (tab.Tag is not TabMarks marks)
+            tab.Tag = marks = new TabMarks();
+        return marks;
+    }
+
+    /// <summary>Makes the tab stand out in the strip by its color, or shows it as the others again.</summary>
+    private void SetHighlight(TabPage tab, bool on)
+    {
+        MarksOf(tab).Highlight = on;
+        _tabs.Invalidate();
+    }
 
     /// <summary>
     /// The name of the folder that the file of the tab is in, if the tab is to be named by it. Null if
@@ -1324,7 +1356,7 @@ internal sealed class MainForm : Form
     /// <summary>Names the tab by the folder of its file, or by the file again.</summary>
     private static void SetFolderTitle(TabPage tab, bool on)
     {
-        tab.Tag = on ? FolderTitleMark : null;
+        MarksOf(tab).FolderTitle = on;
         if (tab is DocPage page)
             page.UpdateTitle();
         else if (PathOf(tab) is { } path)
