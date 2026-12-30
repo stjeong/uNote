@@ -116,13 +116,32 @@ internal sealed partial class HtmlView : Control
             if (diagram is not null)
                 ShowDiagramLarge(diagram);
         });
-        menu.Items.AddRange([separator, savePng, showLarge]);
+        // For a link under the mouse.
+        string? menuLink = null;
+        var copyLink = new ToolStripMenuItem("링크 복사(&K)", null, (_, _) =>
+        {
+            if (menuLink is null)
+                return;
+            try
+            {
+                Clipboard.SetText(TargetOf(menuLink));
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                // Another program holds the clipboard.
+            }
+        });
+        menu.Items.AddRange([copyLink, separator, savePng, showLarge]);
         menu.Opening += (_, _) =>
         {
             copy.Enabled = HasSelection;
             Point mouse = PointToClient(MousePosition);
             // Opened by the keyboard, the menu is not for what the mouse happens to be over.
-            diagram = ClientRectangle.Contains(mouse) && _menuByMouse ? DiagramAt(ToDocument(mouse)) : null;
+            bool atMouse = ClientRectangle.Contains(mouse) && _menuByMouse;
+            diagram = atMouse ? DiagramAt(ToDocument(mouse)) : null;
+            menuLink = atMouse ? RealLinkAt(ToDocument(mouse)) : null;
+            copyLink.Visible = menuLink is not null;
+            Hover(null);
             _menuByMouse = false;
             separator.Visible = savePng.Visible = diagram is not null;
             showLarge.Visible = diagram is not null && OffersLargeDiagram;
@@ -674,16 +693,21 @@ internal sealed partial class HtmlView : Control
             return;
         }
 
-        string text = link;
-        if (!link.StartsWith('#') && FileOf(link) is var (path, id))
-            text = id is null ? path : $"{path}#{id}";
-        else if (link.StartsWith('#'))
-            text = Uri.UnescapeDataString(link);
-
         // Below the mouse pointer.
         _tipShown = true;
-        _tip.Show(text, this, mouse.X, mouse.Y + 22 * DeviceDpi / 96);
+        _tip.Show(TargetOf(link), this, mouse.X, mouse.Y + 22 * DeviceDpi / 96);
     }
+
+    /// <summary>Where the link goes: the full path of a file, with the id after "#", or the address as written.</summary>
+    private string TargetOf(string link)
+    {
+        if (link.StartsWith('#'))
+            return Uri.UnescapeDataString(link);
+        return FileOf(link) is var (path, id) ? (id is null ? path : $"{path}#{id}") : link;
+    }
+
+    /// <summary>The link at the place of the document, if it is one that goes somewhere: not a summary or a copy button.</summary>
+    private string? RealLinkAt(Point point) => LinkAt(point) is { Length: > 0 } link && link[0] != '\0' ? link : null;
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
