@@ -1268,6 +1268,10 @@ internal sealed class MainForm : Form
         // Stops an update check or download that is still running.
         _closed.Cancel();
         _versionTimer.Dispose();
+        // The program goes on with its other windows: nothing of this one is looked after any more.
+        _watchTimer.Dispose();
+        _previewTimer.Dispose();
+        _scrollTimer.Dispose();
 
         // Only the main window is remembered.
         if (_mainWindow is not null)
@@ -1979,7 +1983,7 @@ internal sealed class MainForm : Form
     /// </summary>
     private void CheckFileChanged()
     {
-        if (_askingReload || Current is not { FilePath: { } path } page)
+        if (IsDisposed || Disposing || _askingReload || Current is not { FilePath: { } path } page)
             return;
 
         // A file that is gone or cannot be read is left alone: the text here is all there is.
@@ -1996,8 +2000,8 @@ internal sealed class MainForm : Form
 
         if (page.Dirty)
         {
-            // The question waits until the window is in front.
-            if (ActiveForm is null)
+            // The question waits until this window is in front: not asked over another window of the program.
+            if (ActiveForm != this)
                 return;
 
             _askingReload = true;
@@ -2020,7 +2024,7 @@ internal sealed class MainForm : Form
                 page.PendingStamp = null;
                 return;
             }
-            if (page.IsDisposed || page.FilePath != path)
+            if (IsDisposed || page.IsDisposed || page.FilePath != path)
                 return;
         }
 
