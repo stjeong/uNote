@@ -1291,7 +1291,9 @@ internal sealed class MainForm : Form
         Placement(out Rectangle bounds, out bool maximized);
         new WindowPlacement(bounds, maximized).Save();
         // A window that never had a file leaves the tabs of the window closed before it to be shown again.
-        if (_hadFile || _tabs.TabPages.Cast<TabPage>().Any(tab => PathOf(tab) is not null))
+        // Before an update the files of all the windows were kept, with how each is shown, for the program
+        // that starts in place of this one: a window that closes then must not put its own in their place.
+        if (!_closingForUpdate && (_hadFile || _tabs.TabPages.Cast<TabPage>().Any(tab => PathOf(tab) is not null)))
         {
             SaveSession();
             // The next start shows this window alone.
