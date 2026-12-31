@@ -1695,8 +1695,9 @@ internal sealed class MainForm : Form
                 continue;
 
             string path = Path.Combine(directory, name);
-            var item = new ToolStripMenuItem(name.Replace("&", "&&"), null, (_, _) => OpenInTab(tab, path))
+            var item = new ToolStripMenuItem(name.Replace("&", "&&"), null, (_, _) => OpenSibling(tab, path, ModifierKeys))
             {
+                ToolTipText = "Ctrl+클릭: 새 탭에서 열기, Shift+클릭: 새 창에서 열기",
                 // The file of the tab itself is shown, marked.
                 Checked = name.Equals(currentName, StringComparison.OrdinalIgnoreCase),
             };
@@ -1705,6 +1706,20 @@ internal sealed class MainForm : Form
         }
         if (count > MaxSiblings)
             items.Add(new ToolStripMenuItem($"(외 {count - MaxSiblings:N0}개)") { Enabled = false });
+    }
+
+    /// <summary>
+    /// Opens a file chosen in the list of the tab's folder: in place of the tab, or in a tab of its own
+    /// if Ctrl is held, or in a window of its own if Shift is.
+    /// </summary>
+    private void OpenSibling(TabPage tab, string path, Keys modifiers)
+    {
+        if ((modifiers & Keys.Shift) != 0)
+            OpenLinkedFile(path, heading: null);
+        else if ((modifiers & Keys.Control) != 0)
+            OpenFile(path);
+        else
+            OpenInTab(tab, path);
     }
 
     /// <summary>Asks for a file and opens it in place of the tab.</summary>
