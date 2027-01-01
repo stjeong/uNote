@@ -1611,6 +1611,7 @@ internal sealed class MainForm : Form
     private void FillSiblings(ToolStripMenuItem menu)
     {
         ClearItems(menu);
+        menu.Text = "열기(&O)";
 
         TabPage? tab = _tabs.SelectedTab;
         if (PathOf(tab) is not { } current || Path.GetDirectoryName(current) is not { Length: > 0 } directory)
@@ -1633,6 +1634,10 @@ internal sealed class MainForm : Form
             // The folder is gone or may not be read: nothing to list.
         }
 
+        // The menu and each period say how many files they have, the file of the tab among them.
+        if (files.Count > 0)
+            menu.Text = $"열기(&O) ({CountText(files.Count)})";
+
         DateTime today = DateTime.Today;
         var groups = files.ToLookup(file => PeriodOf(file.Changed.Date, today));
         AddSiblings(menu.DropDownItems, groups[0], tab!, current);
@@ -1641,11 +1646,13 @@ internal sealed class MainForm : Form
             if (!groups[period].Any())
                 continue;
 
-            var group = new ToolStripMenuItem(PeriodNames[period]);
+            var group = new ToolStripMenuItem($"{PeriodNames[period]} ({CountText(groups[period].Count())})");
             AddSiblings(group.DropDownItems, groups[period], tab!, current);
             menu.DropDownItems.Add(group);
         }
     }
+
+    private static string CountText(int files) => files == 1 ? "1 file" : $"{files:N0} files";
 
     /// <summary>Removes the items of the menu, with those of its submenus.</summary>
     private static void ClearItems(ToolStripMenuItem menu)
@@ -2921,7 +2928,16 @@ internal sealed class MainForm : Form
     private void ShowSettings()
     {
         using var dialog = new SettingsForm();
-        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Associate == FileAssociation.IsRegistered)
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        if (dialog.NoFullWidth != Options.NoFullWidth)
+        {
+            Options.SetNoFullWidth(dialog.NoFullWidth);
+            // At once, where the keyboard is: the other editors follow when they get it.
+            Current?.Editor.LeaveFullWidth();
+        }
+        if (dialog.Associate == FileAssociation.IsRegistered)
             return;
 
         if (dialog.Associate ? FileAssociation.Register() : FileAssociation.Unregister())
@@ -2977,6 +2993,10 @@ internal sealed class MainForm : Form
         // The status bar is drawn by the visual style, which has no dark look.
         _status.RenderMode = Theme.Dark ? ToolStripRenderMode.ManagerRenderMode : ToolStripRenderMode.System;
         ColorNewVersionLabel();
+        // The box of the zoom keeps the brush of the theme it was made in: it is given the colors of the
+        // theme by their values, which are others than the ones it has.
+        _zoomBox.BackColor = Color.FromArgb(SystemColors.Window.ToArgb());
+        _zoomBox.ForeColor = Color.FromArgb(SystemColors.WindowText.ToArgb());
         foreach (DocPage page in Pages)
         {
             page.BackColor = page.Editor.BackColor;

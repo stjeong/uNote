@@ -530,7 +530,42 @@ internal sealed class EditorBox : RichTextBox
             return;
         }
         base.WndProc(ref m);
+
+        // The input method is not left at full width: see Options.NoFullWidth. Looked at when the editor
+        // gets the keyboard, and when the mode of the input method changes, by a key or by a program.
+        if (m.Msg == WM_SETFOCUS || (m.Msg == WM_IME_NOTIFY && (int)m.WParam == IMN_SETCONVERSIONMODE))
+            LeaveFullWidth();
     }
+
+    /// <summary>Puts the input method of the editor back to half width, if it is at full width and the setting says so.</summary>
+    public void LeaveFullWidth()
+    {
+        if (!Options.NoFullWidth || !IsHandleCreated)
+            return;
+        IntPtr context = ImmGetContext(Handle);
+        if (context == IntPtr.Zero)
+            return;
+        try
+        {
+            if (ImmGetConversionStatus(context, out int conversion, out int sentence) && (conversion & IME_CMODE_FULLSHAPE) != 0)
+                ImmSetConversionStatus(context, conversion & ~IME_CMODE_FULLSHAPE, sentence);
+        }
+        finally
+        {
+            ImmReleaseContext(Handle, context);
+        }
+    }
+
+    private const int WM_SETFOCUS = 0x0007;
+    private const int WM_IME_NOTIFY = 0x0282;
+    private const int IMN_SETCONVERSIONMODE = 0x0006;
+    private const int IME_CMODE_FULLSHAPE = 0x0008;
+
+    [DllImport("imm32.dll")]
+    private static extern bool ImmGetConversionStatus(IntPtr hIMC, out int conversion, out int sentence);
+
+    [DllImport("imm32.dll")]
+    private static extern bool ImmSetConversionStatus(IntPtr hIMC, int conversion, int sentence);
 
     private void DrawMarks(Rectangle clip)
     {
