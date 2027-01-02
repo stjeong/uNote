@@ -50,6 +50,15 @@ internal sealed class FlowEdge(FlowNode from, FlowNode to)
     public List<PointF> Points = [];
     public PointF LabelCenter;
     public bool LabelPlaced;
+
+    /// <summary>
+    /// Of a link from a node back to itself: the side of the node that its bow is at (-1: above or at the
+    /// left, 1: below or at the right), whether that is above or below, and how far from the node the
+    /// bow begins, which is where the bows nearer to the node on that side end.
+    /// </summary>
+    public int LoopSide = 1;
+    public bool LoopVertical;
+    public float LoopBase;
 }
 
 internal sealed class FlowChart(FlowNode root)
@@ -563,8 +572,15 @@ internal static class FlowLayout
         /// <summary>The middle, across the flow.</summary>
         public float X;
         public float Top, Band;
+        /// <summary>Of a node with links back to itself: the room for their bows before the node, across the flow.</summary>
+        public float Before;
+        /// <summary>The size of the node itself along the flow, which the cell may be larger than.</summary>
+        public float Own;
         public readonly List<Cell> Up = [], Down = [];
     }
+
+    /// <summary>How far the bow of a link from a node back to itself goes from the node, before the scale.</summary>
+    private const float LoopReach = 26;
 
     private sealed class Link(Cell from, Cell to, FlowEdge edge)
     {
@@ -663,8 +679,41 @@ internal static class FlowLayout
                 Width = horizontal ? child.Height : child.Width,
                 Height = horizontal ? child.Width : child.Height,
             };
+            cell.Own = cell.Height;
             cells[child] = cell;
             items.Add(cell);
+
+            // The links of the node back to itself are bows across the flow, by turns on one side of the
+            // node and on the other, each with its text beyond it. The node takes the room of them in the
+            // layout, so that they do not lie on its neighbours or on the links that leave it.
+            if (child.IsGroup)
+                continue;
+            float before = 0, after = 0;
+            int loops = 0;
+            foreach (FlowEdge edge in chart.Edges)
+            {
+                if (edge.From != child || edge.To != child)
+                    continue;
+                bool first = loops++ % 2 == 0;
+                // The first one is above the node in a flow to the side, and at the right of it otherwise.
+                edge.LoopVertical = horizontal;
+                edge.LoopSide = first == horizontal ? -1 : 1;
+                float room = LoopReach * s + (edge.LabelWidth <= 0 ? 4 * s : horizontal ? edge.LabelHeight + 8 * s : edge.LabelWidth + 12 * s);
+                if (edge.LoopSide < 0)
+                {
+                    edge.LoopBase = before;
+                    before += room;
+                }
+                else
+                {
+                    edge.LoopBase = after;
+                    after += room;
+                }
+                if (horizontal)
+                    cell.Height = Math.Max(cell.Height, edge.LabelWidth + 8 * s);
+            }
+            cell.Before = before;
+            cell.Width += before + after;
         }
 
         // The links between what is directly in the group; one that goes deeper links the boxes it starts and ends in.
@@ -828,9 +877,10 @@ internal static class FlowLayout
 
         foreach (Cell cell in items)
         {
-            float x = cell.X - cell.Width / 2 - least, y = cell.Top + (cell.Band - cell.Height) / 2;
+            float x = cell.X - cell.Width / 2 - least + cell.Before, y = cell.Top + (cell.Band - cell.Height) / 2;
             if (flipped)
                 y = along - y - cell.Height;
+            y += (cell.Height - cell.Own) / 2;
             (cell.Item!.X, cell.Item.Y) = horizontal ? (left + y, top + x) : (left + x, top + y);
         }
         foreach (Link link in links)
@@ -1052,13 +1102,31 @@ internal static class FlowLayout
             var points = new List<PointF>();
             if (from == to)
             {
-                // Back to itself: a bow at the right side.
-                float x = from.X + from.Width, y = from.Y + from.Height / 2, reach = 30 * s;
-                points.Add(new PointF(x, y - from.Height * 0.2f));
-                points.Add(new PointF(x + reach, y - from.Height * 0.3f));
-                points.Add(new PointF(x + reach, y + from.Height * 0.3f));
-                points.Add(new PointF(x, y + from.Height * 0.2f));
-                edge.LabelCenter = new PointF(x + reach + edge.LabelWidth / 2 + 6 * s, y);
+                // Back to itself: a bow at a side of the node, with the text beyond it. A bow that is
+                // farther out than another one on its side is wider too, and goes around it.
+                int side = edge.LoopSide;
+                float depth = edge.LoopBase + LoopReach * s;
+                float wider = 1 + edge.LoopBase / (LoopReach * s) * 0.5f;
+                if (edge.LoopVertical)
+                {
+                    float x = from.X + from.Width / 2, y = side < 0 ? from.Y : from.Y + from.Height;
+                    float half = Math.Min(from.Width * 0.2f, 22 * s) * wider;
+                    points.Add(new PointF(x - half, y));
+                    points.Add(new PointF(x - half * 1.5f, y + side * depth));
+                    points.Add(new PointF(x + half * 1.5f, y + side * depth));
+                    points.Add(new PointF(x + half, y));
+                    edge.LabelCenter = new PointF(x, y + side * (depth + 4 * s + edge.LabelHeight / 2));
+                }
+                else
+                {
+                    float x = side < 0 ? from.X : from.X + from.Width, y = from.Y + from.Height / 2;
+                    float half = from.Height * 0.2f * wider;
+                    points.Add(new PointF(x, y - half));
+                    points.Add(new PointF(x + side * depth, y - half * 1.5f));
+                    points.Add(new PointF(x + side * depth, y + half * 1.5f));
+                    points.Add(new PointF(x, y + half));
+                    edge.LabelCenter = new PointF(x + side * (depth + 6 * s + edge.LabelWidth / 2), y);
+                }
             }
             else
             {
