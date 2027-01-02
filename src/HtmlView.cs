@@ -254,6 +254,20 @@ internal sealed partial class HtmlView : Control
             _fonts.Clear();
         var colors = new Palette(Theme.Dark);
         BackColor = colors.Back;
+        // The bars keep the look of the theme that their windows were made in: they are given that of
+        // the theme of now, which may be another one.
+        if (_themedDark != Theme.Dark)
+        {
+            _themedDark = Theme.Dark;
+            foreach (Control bar in new Control[] { _vbar, _hbar })
+            {
+                if (bar.IsHandleCreated)
+                {
+                    ThemeBar(bar);
+                    bar.Invalidate();
+                }
+            }
+        }
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
         _images.BeginPass();
@@ -310,6 +324,9 @@ internal sealed partial class HtmlView : Control
         base.OnHandleCreated(e);
         Relayout(keepPlace: false);
     }
+
+    /// <summary>The theme that the scroll bars were last given the look of. Null: not yet.</summary>
+    private bool? _themedDark;
 
     /// <summary>The scroll bars are windows of their own, which Windows draws: dark with the dark theme.</summary>
     private static void ThemeBar(Control bar) =>
