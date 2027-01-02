@@ -34,6 +34,19 @@ internal sealed class EditorBox : RichTextBox
         HideSelection = false;
         ScrollBars = RichTextBoxScrollBars.Both;
 
+        // The menu of the right mouse button: what is selected is copied, or all the text is selected.
+        var menu = new ContextMenuStrip();
+        var copy = new ToolStripMenuItem("복사(&C)", null, (_, _) => Copy()) { ShortcutKeyDisplayString = "Ctrl+C" };
+        var selectAll = new ToolStripMenuItem("전체 선택(&A)", null, (_, _) => SelectAll()) { ShortcutKeyDisplayString = "Ctrl+A" };
+        menu.Items.Add(copy);
+        menu.Items.Add(selectAll);
+        menu.Opening += (_, _) =>
+        {
+            copy.Enabled = SelectionLength > 0;
+            selectAll.Enabled = TextLength > 0;
+        };
+        ContextMenuStrip = menu;
+
         _restyleTimer.Tick += (_, _) =>
         {
             // Changing the selection would break an IME composition (e.g. Hangul). Try again next tick.
